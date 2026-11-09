@@ -156,6 +156,71 @@ with models.DAG(
           "priority": "medium",
           "images": ("stable",),
       },
+      # DeepSeek-V4.1-Flash text + multimodal logit verification on v5p-128
+      "deepseek41-flash-scanned-logits": {
+          "script_name": "tpu/deepseek/v4.1-flash/2_test_deepseek41_mm",
+          "env": (
+              "STAGES=scanned_logits"
+              " OUTPUT_DIR=/tmp/ds41_mm_out"
+              " BASE_OUTPUT_DIRECTORY=$GCS_OUTPUT"
+              " GCS_LOG_PREFIX=$GCS_OUTPUT"
+              " HF_CKPT_PATH=gs://maxtext-deepseek/deepseek4.1-flash/hf/full"
+              " GOLDEN_TEXT_PKL=gs://maxtext-deepseek/deepseek4.1-flash/"
+              "golden/golden_full.pkl"
+              " MM_GOLDEN_GCS_PREFIX=gs://maxtext-deepseek/deepseek4.1-flash/"
+              "golden/mm_v3"
+          ),
+          "cluster": GkeClusters.TPU_V5P_BODABORG_NAP_CLUSTER.override(
+              core_count=128,
+          ),
+          "time_out_in_min": 180,
+          "owner": test_owner.YAOYU_C,
+          "use_gcluster": True,
+          "priority": "medium",
+          "images": ("stable",),
+      },
+      "deepseek41-flash-unscanned-logits": {
+          "script_name": "tpu/deepseek/v4.1-flash/2_test_deepseek41_mm",
+          "env": (
+              "STAGES=unscanned_logits"
+              " OUTPUT_DIR=/tmp/ds41_mm_out"
+              " BASE_OUTPUT_DIRECTORY=$GCS_OUTPUT"
+              " GCS_LOG_PREFIX=$GCS_OUTPUT"
+              " HF_CKPT_PATH=gs://maxtext-deepseek/deepseek4.1-flash/hf/full"
+              " GOLDEN_TEXT_PKL=gs://maxtext-deepseek/deepseek4.1-flash/"
+              "golden/golden_full.pkl"
+              " MM_GOLDEN_GCS_PREFIX=gs://maxtext-deepseek/deepseek4.1-flash/"
+              "golden/mm_v3"
+          ),
+          "cluster": GkeClusters.TPU_V5P_BODABORG_NAP_CLUSTER.override(
+              core_count=128,
+          ),
+          "time_out_in_min": 180,
+          "owner": test_owner.YAOYU_C,
+          "use_gcluster": True,
+          "priority": "medium",
+          "images": ("stable",),
+      },
+      # DeepSeek-V4.1-Flash multimodal pre-training (train_e2e) on 1x v5p-256
+      # (128 MegaCore devices, fsdp=8, ep=16; 1x/2x v5p-128 OOM in HBM)
+      "deepseek41-flash-train-e2e": {
+          "script_name": "tpu/deepseek/v4.1-flash/2_test_deepseek41_mm",
+          "env": (
+              "STAGES=train_e2e"
+              " OUTPUT_DIR=/tmp/ds41_mm_out"
+              " BASE_OUTPUT_DIRECTORY=$GCS_OUTPUT"
+              " GCS_LOG_PREFIX=$GCS_OUTPUT"
+              " HF_CKPT_PATH=gs://maxtext-deepseek/deepseek4.1-flash/hf/full"
+          ),
+          "cluster": GkeClusters.TPU_V5P_BODABORG_NAP_CLUSTER.override(
+              core_count=256,
+          ),
+          "time_out_in_min": 180,
+          "owner": test_owner.YAOYU_C,
+          "use_gcluster": True,
+          "priority": "medium",
+          "images": ("stable",),
+      },
   }
 
   unchained_tests = []
