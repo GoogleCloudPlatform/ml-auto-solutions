@@ -21,7 +21,7 @@ dags/sparsity_diffusion_devx/configs/project_bite* @RissyRan @parambole @jiangjy
 
 dags/inference @vipannalla @mailvijayasingh @sixiang-google @joezijunzhou @xibinliu @andrewyct @severus-ho @alfredyu-cienet @hsuan-lun-chiang
 
-dags/map_reproducibility @crankshaw-google @polydier1 @gunjanj007 @stingram @utkarshsharma1 @cneel8986 @Doris26 @wang2yn84 @zshu188 @xibinliu @andrewyct @severus-ho @alfredyu-cienet @hsuan-lun-chiang
+dags/map_reproducibility @crankshaw-google @polydier1 @gunjanj007 @utkarshsharma1 @cneel8986 @Doris26 @wang2yn84 @zshu188 @xibinliu @andrewyct @severus-ho @alfredyu-cienet @hsuan-lun-chiang
 
 dags/orbax @abhinavclemson @xuefgu @xibinliu @andrewyct @severus-ho @alfredyu-cienet @hsuan-lun-chiang @RexBearIU
 
