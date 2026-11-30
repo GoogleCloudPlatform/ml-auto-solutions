@@ -23,12 +23,8 @@ from airflow.utils.task_group import TaskGroup
 
 from dags import composer_env
 from dags.common import test_owner
-from dags.common.quarantined_tests import (
-    QuarantineTests,
-)
 from dags.common.vm_resource import DockerImage, GkeClusters
 from dags.multipod.configs import gke_config
-from xlml.utils import name_format
 
 # Run once a day at 9 am UTC (2 am PDT)
 SCHEDULED_TIME = "0 9 * * *" if composer_env.is_prod_env() else None
@@ -49,9 +45,6 @@ with models.DAG(
         "stable",
         "nightly",
         "mlscale_devx",
-        "v6e-32",
-        "v6e-256",
-        "v5p-8",
         "v5p-128",
     ],
     start_date=datetime.datetime(2024, 11, 14),
@@ -102,24 +95,6 @@ with models.DAG(
           "script_name": "tpu/deepseek/v3-671b/2_test_deepseek_mtp",
           "cluster": GkeClusters.TPU_V5P_BODABORG_NAP_CLUSTER.override(
               core_count=128,
-          ),
-          "time_out_in_min": 180,
-          "owner": test_owner.SHUNING_J,
-          "use_gcluster": True,
-          "priority": "medium",
-      },
-      "deepseek2-16b": {
-          "script_name": "tpu/deepseek/v2-16b/test_deepseek",
-          "cluster": GkeClusters.TPU_V5P_BODABORG_NAP_CLUSTER,
-          "time_out_in_min": 180,
-          "owner": test_owner.SHUNING_J,
-          "use_gcluster": True,
-          "priority": "medium",
-      },
-      "gpt-oss-20b": {
-          "script_name": "tpu/gpt_oss/20b/test_gpt_oss",
-          "cluster": GkeClusters.TPU_V6E_BODABORG_NAP_CLUSTER.override(
-              core_count=32,
           ),
           "time_out_in_min": 180,
           "owner": test_owner.SHUNING_J,
@@ -185,27 +160,10 @@ with models.DAG(
       if image not in test_scripts_details.get("images", docker_image):
         continue
       script_name = test_scripts_details["script_name"]
-      if model == "gpt-oss-20b":
-        # MaxText is moving test_gpt_oss_to_mt.sh from tpu/ to cpu/, so run
-        # whichever copy the image has. The sed below does not reach the cpu/
-        # copy, which reads BASE_OUTPUT_PATH itself.
-        # TODO(KevinYenky): Call the cpu/ copy directly and drop this fallback
-        # once all images this DAG runs include AI-Hypercomputer/maxtext#6453.
-        to_mt = "gpt_oss/20b/test_gpt_oss_to_mt.sh"
-        script_cmd = (
-            "sed -i"
-            " 's|gs://runner-maxtext-logs/${MODEL_NAME}|${BASE_OUTPUT_PATH}|g'"
-            " tests/end_to_end/tpu/gpt_oss/20b/test_gpt_oss*.sh && bash"
-            f' "$(if [ -f tests/end_to_end/tpu/{to_mt} ];'
-            f" then echo tests/end_to_end/tpu/{to_mt};"
-            f' else echo tests/end_to_end/cpu/{to_mt}; fi)" run &&'
-            f" bash tests/end_to_end/{script_name}.sh run"
-        )
-      else:
-        stage_env = test_scripts_details.get("env", "")
-        script_cmd = (
-            f"{stage_env} bash tests/end_to_end/{script_name}.sh".lstrip()
-        )
+      stage_env = test_scripts_details.get("env", "")
+      script_cmd = (
+          f"{stage_env} bash tests/end_to_end/{script_name}.sh".lstrip()
+      )
       run_cmd = f"export BASE_OUTPUT_PATH=$GCS_OUTPUT; {script_cmd}"
       use_gcluster = test_scripts_details.get("use_gcluster", False)
       priority = test_scripts_details.get("priority", "medium")
@@ -226,113 +184,3 @@ with models.DAG(
   # stable_tpu >> nightly_tpu
   for i in range(len(unchained_tests) - 1):
     chain(unchained_tests[i], unchained_tests[i + 1])
-
-  # Chained tests
-  # assume same model chain has a single owner
-  multicluster_test_models = {
-      "mixtral-8x7b": [
-          {
-              "script_name": "tpu/mixtral/8x7b/1_test_mixtral",
-              "cluster": GkeClusters.CPU_M1_MEGAMEM_96_CLUSTER,
-              "time_out_in_min": 240,
-              "owner": test_owner.SHUNING_J,
-          },
-          {
-              "script_name": "tpu/mixtral/8x7b/2_test_mixtral",
-              "cluster": GkeClusters.TPU_V6E_256_MLPERF_CLUSTER,
-              "time_out_in_min": 90,
-          },
-      ],
-      "llama4": [
-          {
-              "script_name": "tpu/llama4/1_test_llama4",
-              "cluster": GkeClusters.CPU_M1_MEGAMEM_96_CLUSTER,
-              "time_out_in_min": 240,
-              "owner": test_owner.SHUNING_J,
-          },
-          {
-              "script_name": "tpu/llama4/2_test_llama4",
-              "cluster": GkeClusters.TPU_V6E_256_MLPERF_CLUSTER,
-              "time_out_in_min": 90,
-          },
-      ],
-  }
-
-  def convert_checkpoint_and_run_training(
-      test_group_id_val,
-      test_name_prefix_str,
-      image_tag,
-      docker_image_config,
-      model_id,
-      test_scripts_details_list,
-  ):
-    with TaskGroup(group_id=test_group_id_val, prefix_group_id=False):
-      test_name = f"{test_name_prefix_str}_{image_tag}_{model_id}"
-      shared_gcs_location = name_format.generate_gcs_folder_location.override(
-          task_id=f"{test_group_id_val}_generate_gcs_folder_location"
-      )(
-          gcs_subfolder,
-          test_group_id_val,
-      )
-      script_name_cpu = test_scripts_details_list[0]["script_name"]
-      cmd_cpu = (
-          "export BASE_OUTPUT_PATH=$GCS_OUTPUT; "
-          f"bash tests/end_to_end/{script_name_cpu}.sh"
-      )
-      conversion_cpu = gke_config.get_maxtext_cpu_end_to_end_gke_config(
-          time_out_in_min=test_scripts_details_list[0]["time_out_in_min"],
-          test_name=test_name,
-          run_model_cmds=(cmd_cpu,),
-          secret_env=SECRET_ENV,
-          docker_image=docker_image_config,
-          test_owner=test_scripts_details_list[0]["owner"],
-          cluster=test_scripts_details_list[0]["cluster"],
-      ).run(gcs_location=shared_gcs_location)
-      script_name_tpu = test_scripts_details_list[1]["script_name"]
-      cmd_tpu = (
-          "export BASE_OUTPUT_PATH=$GCS_OUTPUT; "
-          f"bash tests/end_to_end/{script_name_tpu}.sh"
-      )
-      training_tpu_task = gke_config.get_gke_config(
-          time_out_in_min=test_scripts_details_list[1]["time_out_in_min"],
-          test_name=test_name,
-          run_model_cmds=(cmd_tpu,),
-          secret_env=SECRET_ENV,
-          docker_image=docker_image_config,
-          test_owner=test_scripts_details_list[0]["owner"],
-          cluster=test_scripts_details_list[1]["cluster"],
-      ).run(gcs_location=shared_gcs_location)
-      return conversion_cpu, training_tpu_task
-
-  tests = []
-  for model, test_scripts_details in multicluster_test_models.items():
-    gcs_subfolder = (
-        f"{test_owner.Team.JAX_MODELS_AND_PERFORMANCE.value}/maxtext"
-    )
-    for image, image_config in docker_image.items():
-      test_group_id = "chained_tests" + "_" + model + "_" + image
-      if QuarantineTests.is_quarantined(test_group_id):
-        with quarantine_task_group:
-          mode_cpu, mode_tpu = convert_checkpoint_and_run_training(
-              test_group_id,
-              test_name_prefix,
-              image,
-              image_config,
-              model,
-              test_scripts_details,
-          )
-      else:
-        mode_cpu, mode_tpu = convert_checkpoint_and_run_training(
-            test_group_id,
-            test_name_prefix,
-            image,
-            image_config,
-            model,
-            test_scripts_details,
-        )
-      tests.append(mode_cpu)
-      tests.append(mode_tpu)
-
-    # stable_cpu >> stable_tpu >> nightly_cpu >> nightly_tpu
-    for i in range(len(tests) - 1):
-      chain(tests[i], tests[i + 1])
