@@ -70,7 +70,6 @@ whitelisted_dags:
 - maxtext_emc_orbax_res_local
 - maxtext_emc_resume_from_gcs
 - maxtext_emc_save_gcs
-- maxtext_end_to_end
 - maxtext_goodput_functional_e2e
 - maxtext_gpu_end_to_end
 - maxtext_gpu_inference
@@ -93,7 +92,6 @@ whitelisted_dags:
 - maxtext_v5e_configs_perf
 - maxtext_v5p_configs_perf
 - mxla_collective_nightly
-- mxla_gpt_6b_nightly_gke
 - mxla_maxtext_nightly_gke
 - new_internal_a3mega_llama3.1-405b_512gpus_bf16_maxtext
 - new_internal_a3mega_llama3.1-405b_512gpus_fp8_maxtext
