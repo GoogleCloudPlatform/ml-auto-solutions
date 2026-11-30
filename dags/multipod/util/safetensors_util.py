@@ -30,6 +30,8 @@ This module serves two roles without embedding multiline script strings:
    - `compare`: Compares in-memory `safetensors_dynamic` weights, Step-0 Orbax
      checkpoints, trained Step-(N-1) Orbax checkpoints, and per-step losses
      against the reference `to_maxtext` workflow.
+   - `load`: Loads the weights with `safetensors_dynamic` and stops, for
+     models whose training state does not fit on the slice.
 """
 
 import argparse
@@ -275,9 +277,14 @@ def build_stage_summary_cmd(
     gcs_cache_dir: str = "",
     ref_log: str = "",
     ref_log_gcs: str = "",
+    require_timings: bool = False,
     remote_path: str = REMOTE_UTIL_PATH,
 ) -> str:
-  """Builds a Pod-0 command that parses stage timings and writes JSON to GCS."""
+  """Builds a Pod-0 command that parses stage timings and writes JSON to GCS.
+
+  With `require_timings` the command fails when the log has no
+  `safetensors_dynamic` timings.
+  """
   stage_cmd = require_remote_util_cmd(remote_path)
   optional_flags = []
   if prestage_timing:
@@ -288,6 +295,8 @@ def build_stage_summary_cmd(
     optional_flags.append(f"--ref_log={shlex.quote(ref_log)}")
   if ref_log_gcs:
     optional_flags.append(f"--ref_log_gcs={ref_log_gcs}")
+  if require_timings:
+    optional_flags.append("--require_timings")
   opt_str = (" " + " ".join(optional_flags)) if optional_flags else ""
   return (
       f"if {POD0_CONDITION}; then "
@@ -979,6 +988,14 @@ def run_summarize_stages(args: argparse.Namespace) -> dict[str, Any]:
       "[StageSummary] safetensors_dynamic="
       f"{json.dumps(dyn_stages, sort_keys=True)}"
   )
+  if (
+      getattr(args, "require_timings", False)
+      and dyn_stages["total_dynamic_load_seconds"] is None
+  ):
+    raise RuntimeError(
+        f"No safetensors_dynamic timings found in {args.dyn_log}: the log is "
+        "missing or the MaxText log format has changed."
+    )
   return summary
 
 
@@ -1425,6 +1442,38 @@ def run_compare(
   return report
 
 
+def run_load(model_rest: list[str]) -> int:
+  """Loads the weights with `safetensors_dynamic` on TPU; no training step.
+
+  Only the weights go to the devices (no optimizer state, no gradients), so
+  this fits on slices where a training step does not. Returns the number of
+  parameter leaves that were loaded.
+  """
+  if jax is None or pyconfig is None or maxtext_utils is None:
+    raise RuntimeError("JAX and MaxText are required for load.")
+
+  config = pyconfig.initialize(["load"] + model_rest)
+  mesh = maxtext_utils.get_mesh_from_config(config)
+  abstract_state = _abstract_train_state(config, mesh)
+  start = time.time()
+  params = _load_params(
+      config,
+      abstract_state,
+      config.load_parameters_path,
+      layout="safetensors_dynamic",
+  )
+  num_leaves = len(traverse_util.flatten_dict(params)) if params else 0
+  if not num_leaves:
+    raise RuntimeError(
+        f"No parameters were loaded from {config.load_parameters_path}."
+    )
+  _log(
+      f"[LoadOnly] Loaded {num_leaves} parameter leaves from "
+      f"{config.load_parameters_path} in {time.time() - start:.2f}s"
+  )
+  return num_leaves
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
   """Constructs the CLI argument parser for remote TPU pod subcommands."""
   parser = argparse.ArgumentParser(
@@ -1458,6 +1507,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   summary_parser.add_argument("--to_maxtext_save_dtype", default="")
   summary_parser.add_argument("--dyn_log_gcs", default="")
   summary_parser.add_argument("--ref_log_gcs", default="")
+  summary_parser.add_argument("--require_timings", action="store_true")
 
   compare_parser = subparsers.add_parser(
       "compare",
@@ -1480,6 +1530,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
   compare_parser.add_argument("--ref_log_gcs", default="")
   compare_parser.add_argument("--cmp_log_gcs", default="")
 
+  subparsers.add_parser(
+      "load",
+      help="Load the weights with safetensors_dynamic; no training step.",
+  )
+
   return parser
 
 
@@ -1500,6 +1555,8 @@ def main(argv: list[str] | None = None) -> None:
     run_summarize_stages(args)
   elif args.subcommand == "compare":
     run_compare(args, extra_args)
+  elif args.subcommand == "load":
+    run_load(extra_args)
 
 
 if __name__ == "__main__" and len(sys.argv) > 1:

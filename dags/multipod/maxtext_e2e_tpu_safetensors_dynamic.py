@@ -126,8 +126,18 @@ class SafetensorsComparisonSpec:
   max_target_length: int = 2048
   atol: float = 0.0
   comparison_supported: bool = True
+  # True for a model whose training state does not fit on the slice:
+  # `safetensors-dyn` only loads the weights and runs no training step. Such a
+  # spec has no comparison (`comparison_supported=False`).
+  skip_training: bool = False
   extra_maxtext_flags: tuple[str, ...] = ()
-  extra_to_maxtext_flags: tuple[str, ...] = ()
+  # Options of the offline `to_maxtext` conversion only. Lazy loading reads one
+  # tensor at a time, so it needs little host memory. A spec replaces the
+  # default when its checkpoint cannot be converted that way.
+  extra_to_maxtext_flags: tuple[str, ...] = ("--lazy_load_tensors=True",)
+  # Commands that pod 0 runs before the conversion, e.g. to install PyTorch for
+  # a non-lazy conversion (the MaxText image does not have it).
+  to_maxtext_setup_cmds: tuple[str, ...] = ()
   time_out_in_min: int = 60
   priority: str = "medium"
 
@@ -230,6 +240,11 @@ def create_safetensors_comparison_task_group(
   `hf_to_gcs_group` is the model's `hf-to-gcs` job; `safetensors-dyn` starts
   after it.
   """
+  if spec.skip_training and spec.comparison_supported:
+    raise ValueError(
+        f"{spec.model_name}: skip_training needs comparison_supported=False "
+        "(the comparison reads checkpoints that training writes)."
+    )
   with TaskGroup(group_id=spec.group_id) as model_group:
     run_name = RUN_NAME_TEMPLATE
     model = spec.model_name
@@ -350,6 +365,10 @@ def create_safetensors_comparison_task_group(
         weight_dtype=weight_dtype,
         to_maxtext_save_dtype=to_mt_save_dtype,
         dyn_log_gcs=dyn_log_gcs,
+        # After a passed training the timings must be in the log. The copy in
+        # the EXIT trap below stays lenient, so a failed job still writes the
+        # timings that exist.
+        require_timings=True,
     )
     stage_summary_trap_cmd = (
         f"python3 {safetensors_util.REMOTE_UTIL_PATH} summarize_stages "
@@ -360,6 +379,25 @@ def create_safetensors_comparison_task_group(
         f"--dyn_log_gcs={dyn_log_gcs} "
         f"--prestage_timing={prestage_timing_gcs} "
         f"--gcs_cache_dir={shared_hf_gcs_cache}"
+    )
+
+    # With `skip_training` the job loads the weights with the same MaxText
+    # flags and stops; there is no metrics file to upload.
+    dyn_program = (
+        f"python3 {safetensors_util.REMOTE_UTIL_PATH} load"
+        if spec.skip_training
+        else "python3 -m maxtext.trainers.pre_train.train"
+    )
+    dyn_upload_metrics_cmds = (
+        ()
+        if spec.skip_training
+        else (
+            (
+                f"if {safetensors_util.POD0_CONDITION}; then "
+                "gsutil cp /tmp/metrics_safetensors_dynamic.txt "
+                f"{dyn_metrics_gcs}; fi"
+            ),
+        )
     )
 
     safetensors_dynamic_cmds = (
@@ -376,7 +414,7 @@ def create_safetensors_comparison_task_group(
             dyn_local_log,
         ),
         safetensors_util.pod0_tee_cmd(
-            "python3 -m maxtext.trainers.pre_train.train "
+            f"{dyn_program} "
             f"{dyn_train_flags} "
             f"base_output_directory={train_dyn_dir} "
             f"run_name={train_dyn_run} "
@@ -386,11 +424,7 @@ def create_safetensors_comparison_task_group(
             dyn_local_log,
         ),
         safetensors_util.pod0_tee_cmd(stage_summary_cmd, dyn_local_log),
-        (
-            f"if {safetensors_util.POD0_CONDITION}; then "
-            f"gsutil cp /tmp/metrics_safetensors_dynamic.txt {dyn_metrics_gcs};"
-            " fi"
-        ),
+        *dyn_upload_metrics_cmds,
     )
 
     safetensors_dynamic_task = gke_config.get_gke_config(
@@ -435,6 +469,7 @@ def create_safetensors_comparison_task_group(
               "print(f'[to_maxtext] HF snapshot_download completed in "
               "{time.time() - t0:.2f}s', flush=True)\""
           ),
+          *spec.to_maxtext_setup_cmds,
           (
               "env JAX_PLATFORMS=cpu python3 -m "
               "maxtext.checkpoint_conversion.to_maxtext "
@@ -443,10 +478,9 @@ def create_safetensors_comparison_task_group(
               f"base_output_directory={to_maxtext_dir} "
               f"scan_layers={scan_layers} "
               "hardware=cpu "
-              f"skip_jax_distributed_system=True{extra_to_mt_str} "
+              "skip_jax_distributed_system=True "
               f"--hf_model_path={local_hf_dir} "
-              "--lazy_load_tensors=True "
-              f"--save_dtype={to_mt_save_dtype}"
+              f"--save_dtype={to_mt_save_dtype}{extra_to_mt_str}"
           ),
           f"rm -rf {local_hf_dir}",
       )
@@ -644,9 +678,12 @@ with models.DAG(
         "run_name": Param(
             default="",
             type="string",
+            # The name goes into shell commands and GCS paths.
+            pattern=r"^[A-Za-z0-9._-]*$",
             description=(
                 "Unique run name for checkpoints and comparison outputs "
-                "(defaults to safetensors-dynamic-{{ ts_nodash }})"
+                "(defaults to safetensors-dynamic-{{ ts_nodash }}). Letters, "
+                "digits, '.', '_' and '-' only."
             ),
         ),
         "run_mode": Param(

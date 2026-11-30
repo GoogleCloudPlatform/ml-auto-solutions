@@ -1091,6 +1091,234 @@ class SafetensorsUtilTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode == 0, expected)
 
+  def test_run_name_param_accepts_only_shell_safe_names(self):
+    # `run_name` goes into shell commands and GCS paths
+    param = safetensors_dag.dag.params.get_param("run_name")
+    for good in ("", "unit-run-01", "p2_v6e.cmp-1127"):
+      with self.subTest(run_name=good):
+        self.assertEqual(param.resolve(good), good)
+    for bad in ("a b", "a;rm -rf x", "a'b", "$(id)", "a/b", "{{ x }}"):
+      with self.subTest(run_name=bad):
+        with self.assertRaises(Exception):
+          param.resolve(bad)
+
+  def test_to_maxtext_conversion_options(self):
+    # The conversion reads tensors lazily by default. A spec can replace the
+    # conversion options and add setup commands, e.g. for a checkpoint that
+    # needs the non-lazy `transformers` load, which needs PyTorch.
+    captured: list[tuple[str, str]] = []
+    real_get_gke_config = safetensors_dag.gke_config.get_gke_config
+
+    def _spy_get_gke_config(**kwargs):
+      captured.append(
+          (kwargs["test_name"], "\n".join(kwargs["run_model_cmds"]))
+      )
+      return real_get_gke_config(**kwargs)
+
+    install = (
+        "python3 -m pip install -q torch "
+        "--index-url https://download.pytorch.org/whl/cpu"
+    )
+    with mock.patch.object(
+        safetensors_dag.gke_config,
+        "get_gke_config",
+        side_effect=_spy_get_gke_config,
+    ):
+      with models.DAG(
+          dag_id="test_to_maxtext_conversion_options",
+          schedule=None,
+          start_date=datetime.datetime(2026, 6, 10),
+      ):
+        safetensors_dag.create_safetensors_comparison_task_group(
+            safetensors_dag.SafetensorsComparisonSpec(
+                model_name="qwen3-8b",
+                hf_repo="Qwen/Qwen3-8B",
+            )
+        )
+        safetensors_dag.create_safetensors_comparison_task_group(
+            safetensors_dag.SafetensorsComparisonSpec(
+                model_name="gemma3-4b",
+                hf_repo="google/gemma-3-4b-it",
+                extra_to_maxtext_flags=(
+                    "--lazy_load_tensors=False",
+                    "--eager_load_method=transformers",
+                ),
+                to_maxtext_setup_cmds=(install,),
+            )
+        )
+
+    to_mt = [cmds for name, cmds in captured if name == "to-mt"]
+    self.assertEqual(len(to_mt), 2)
+    default_cmds, custom_cmds = to_mt
+    convert = "maxtext.checkpoint_conversion.to_maxtext"
+    # The job text holds the conversion command more than once (logged and
+    # plain form), so count the flag per conversion command.
+    self.assertGreater(default_cmds.count(convert), 0)
+    self.assertEqual(
+        default_cmds.count("--lazy_load_tensors=True"),
+        default_cmds.count(convert),
+    )
+    self.assertNotIn("pip install", default_cmds)
+    self.assertNotIn("--lazy_load_tensors=True", custom_cmds)
+    self.assertIn(
+        "--lazy_load_tensors=False --eager_load_method=transformers",
+        custom_cmds,
+    )
+    # The setup runs after the download and before the conversion.
+    self.assertLess(
+        custom_cmds.index("snapshot_download"), custom_cmds.index(install)
+    )
+    self.assertLess(custom_cmds.index(install), custom_cmds.index(convert))
+    # The conversion options do not leak into the other jobs.
+    for name, cmds in captured:
+      if name != "to-mt":
+        self.assertNotIn("lazy_load_tensors", cmds, msg=name)
+        self.assertNotIn("pip install", cmds, msg=name)
+
+  def test_skip_training_spec_loads_weights_without_training(self):
+    spec_cls = safetensors_dag.SafetensorsComparisonSpec
+    captured: list[tuple[str, tuple[str, ...]]] = []
+    real_get_gke_config = safetensors_dag.gke_config.get_gke_config
+
+    def _spy_get_gke_config(**kwargs):
+      captured.append((kwargs["test_name"], tuple(kwargs["run_model_cmds"])))
+      return real_get_gke_config(**kwargs)
+
+    with mock.patch.object(
+        safetensors_dag.gke_config,
+        "get_gke_config",
+        side_effect=_spy_get_gke_config,
+    ):
+      with models.DAG(
+          dag_id="test_safetensors_skip_training",
+          schedule=None,
+          start_date=datetime.datetime(2026, 6, 10),
+      ):
+        safetensors_dag.create_safetensors_comparison_task_group(
+            spec_cls(
+                model_name="qwen3-235b-a22b",
+                hf_repo="Qwen/Qwen3-235B-A22B-Thinking-2507",
+                core_count=64,
+                weight_dtype="bfloat16",
+                comparison_supported=False,
+                skip_training=True,
+            )
+        )
+        safetensors_dag.create_safetensors_comparison_task_group(
+            spec_cls(
+                model_name="qwen3-0.6b",
+                hf_repo="Qwen/Qwen3-0.6B",
+                comparison_supported=False,
+            )
+        )
+        # The comparison reads checkpoints that training writes
+        with self.assertRaisesRegex(ValueError, "skip_training"):
+          safetensors_dag.create_safetensors_comparison_task_group(
+              spec_cls(model_name="m", hf_repo="org/m", skip_training=True)
+          )
+
+    # Only `safetensors-dyn` is built for each spec
+    self.assertEqual(
+        [name for name, _ in captured], ["safetensors-dyn", "safetensors-dyn"]
+    )
+    load_only, trains = ("\n".join(cmds) for _, cmds in captured)
+    load_cmd = "python3 /tmp/safetensors_util.py load src/maxtext/configs"
+    train_cmd = "python3 -m maxtext.trainers.pre_train.train"
+    # `skip_training`: the load command with the same MaxText flags, no
+    # training command and no metrics upload; timings are still required
+    self.assertIn(load_cmd, load_only)
+    self.assertNotIn(train_cmd, load_only)
+    self.assertNotIn("gsutil cp /tmp/metrics", load_only)
+    self.assertIn("model_name=qwen3-235b-a22b ", load_only)
+    self.assertIn("weight_dtype=bfloat16 ", load_only)
+    self.assertIn("source_checkpoint_layout=safetensors_dynamic", load_only)
+    self.assertIn("--verify_only", load_only)
+    self.assertIn("--require_timings", load_only)
+    # Default: unchanged
+    self.assertIn(train_cmd, trains)
+    self.assertNotIn(" load src/maxtext", trains)
+    self.assertIn("gsutil cp /tmp/metrics_safetensors_dynamic.txt", trains)
+    for script in (load_only, trains):
+      rendered = jinja2.Template(script).render(
+          params={"run_name": "unit-run-01", "run_mode": "e2e_only"},
+          ts_nodash="20261027T060000",
+      )
+      proc = subprocess.run(
+          ["bash", "-n"],
+          input=rendered,
+          text=True,
+          capture_output=True,
+          check=False,
+      )
+      self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+  def test_load_cli_loads_weights_and_fails_when_nothing_is_loaded(self):
+    loaded_from: list[tuple[str, str]] = []
+    weights = {"decoder": {"w": np.array([1.0, 2.0]), "b": np.array([0.5])}}
+
+    def _fake_load_params(config, abstract_state, path, layout="orbax"):
+      del config, abstract_state
+      loaded_from.append((path, layout))
+      return weights
+
+    fake_pyconfig = types.SimpleNamespace(
+        initialize=mock.Mock(
+            return_value=types.SimpleNamespace(
+                load_parameters_path="gs://bkt/hf_cache/org_model"
+            )
+        )
+    )
+    fake_mt_utils = types.SimpleNamespace(
+        get_mesh_from_config=lambda cfg: "fake_mesh"
+    )
+    argv = [
+        "load",
+        "src/maxtext/configs/base.yml",
+        "model_name=qwen3-235b-a22b",
+        "steps=2",
+    ]
+    with (
+        mock.patch.object(safetensors_util, "jax", types.SimpleNamespace()),
+        mock.patch.object(safetensors_util, "pyconfig", fake_pyconfig),
+        mock.patch.object(safetensors_util, "maxtext_utils", fake_mt_utils),
+        mock.patch.object(
+            safetensors_util,
+            "traverse_util",
+            types.SimpleNamespace(flatten_dict=_flatten_dict),
+        ),
+        mock.patch.object(
+            safetensors_util, "_abstract_train_state", return_value="abstract"
+        ),
+        mock.patch.object(
+            safetensors_util, "_load_params", side_effect=_fake_load_params
+        ),
+    ):
+      # 1. The MaxText flags pass through, and the dynamic loader is used
+      safetensors_util.main(argv)
+      fake_pyconfig.initialize.assert_called_once_with(["load"] + argv[1:])
+      self.assertEqual(
+          loaded_from, [("gs://bkt/hf_cache/org_model", "safetensors_dynamic")]
+      )
+      self.assertEqual(safetensors_util.run_load(argv[1:]), 2)
+      # 2. Nothing loaded: the job fails
+      for empty in ({}, None):
+        weights = empty
+        with self.subTest(weights=empty):
+          with self.assertRaisesRegex(RuntimeError, "No parameters"):
+            safetensors_util.main(argv)
+      # 3. A load error is not swallowed
+      with mock.patch.object(
+          safetensors_util,
+          "_load_params",
+          side_effect=FileNotFoundError("missing shard"),
+      ):
+        with self.assertRaisesRegex(FileNotFoundError, "missing shard"):
+          safetensors_util.main(argv)
+    # 4. Without MaxText (e.g. where the DAG is parsed) the error says so
+    with mock.patch.object(safetensors_util, "jax", None):
+      with self.assertRaisesRegex(RuntimeError, "required for load"):
+        safetensors_util.main(argv)
+
   def test_resolve_comparison_enabled(self):
     # `resolve_comparison_enabled` requires a valid `run_mode`
     self.assertTrue(
@@ -1171,6 +1399,15 @@ class SafetensorsUtilTest(unittest.TestCase):
         s for s in safetensors_dag.TEST_SPECS if s.model_name == "gemma2-2b"
     )
     self.assertEqual(gemma.weight_dtype, "bfloat16")
+    # Every phase-1 spec converts lazily, without setup, and trains
+    for spec in safetensors_dag.TEST_SPECS:
+      self.assertEqual(
+          spec.extra_to_maxtext_flags,
+          ("--lazy_load_tensors=True",),
+          msg=spec.group_id,
+      )
+      self.assertEqual(spec.to_maxtext_setup_cmds, (), msg=spec.group_id)
+      self.assertFalse(spec.skip_training, msg=spec.group_id)
 
     # Build TaskGroups covering:
     # 1. `comparison_supported=True` (3 tasks built, toggled by `run_mode`)
@@ -1253,6 +1490,13 @@ class SafetensorsUtilTest(unittest.TestCase):
         )
     self.assertIn("stage_timings.json", rendered_e2e)
     self.assertIn("trap ", rendered_e2e)
+    # The summary step after training fails without timings; the one copy in
+    # the EXIT trap does not.
+    self.assertGreater(rendered_e2e.count("--require_timings"), 0)
+    self.assertEqual(
+        rendered_e2e.count("summarize_stages"),
+        rendered_e2e.count("--require_timings") + 1,
+    )
 
     rendered_compare = jinja2.Template(dyn_70b_cmds).render(
         params={
@@ -1476,6 +1720,61 @@ class SafetensorsUtilTest(unittest.TestCase):
       before = dict(bucket.blobs)
       safetensors_util.main(argv)
       self.assertEqual(bucket.blobs, before)
+
+  def test_summarize_stages_require_timings(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      tmp = pathlib.Path(tmpdir)
+      good_log = tmp / "dyn.log"
+      good_log.write_text(
+          "Total safetensors_dynamic duration: 12.5s\n", encoding="utf-8"
+      )
+      out = tmp / "stage_timings.json"
+      with mock.patch.object(safetensors_util, "epath", None):
+        # 1. Timings in the log: passes with `--require_timings`
+        safetensors_util.main([
+            "summarize_stages",
+            f"--dyn_log={good_log}",
+            f"--out={out}",
+            "--require_timings",
+        ])
+        # 2. No timings (missing log, or the log wording changed): fails,
+        # and the summary is still written for whoever debugs it
+        out.unlink()
+        for bad_log in (tmp / "missing.log", tmp / "changed.log"):
+          (tmp / "changed.log").write_text("Loaded in 3s\n", encoding="utf-8")
+          with self.subTest(log=bad_log.name):
+            with self.assertRaisesRegex(RuntimeError, "No safetensors_dynamic"):
+              safetensors_util.main([
+                  "summarize_stages",
+                  f"--dyn_log={bad_log}",
+                  f"--out={out}",
+                  "--require_timings",
+              ])
+            self.assertTrue(out.exists())
+        # 3. Without the flag the same input still passes (EXIT trap use)
+        safetensors_util.main([
+            "summarize_stages",
+            f"--dyn_log={tmp / 'missing.log'}",
+            f"--out={out}",
+        ])
+
+    # The DAG's command builder adds the flag only when asked
+    kwargs = {
+        "dyn_log": "/tmp/dyn.log",
+        "stage_timings_gcs": "gs://bkt/out.json",
+        "weight_dtype": "bfloat16",
+        "to_maxtext_save_dtype": "bfloat16",
+        "dyn_log_gcs": "gs://bkt/dyn.log",
+    }
+    self.assertNotIn(
+        "--require_timings", safetensors_util.build_stage_summary_cmd(**kwargs)
+    )
+    self.assertIn(
+        "--dyn_log_gcs=gs://bkt/dyn.log --require_timings; fi",
+        safetensors_util.build_stage_summary_cmd(
+            **kwargs, require_timings=True
+        ),
+    )
 
   def test_to_maxtext_log_with_gcs_copy_instead_of_hf_download(self):
     # `to_maxtext` can take its input from a GCS copy; that time is then the
