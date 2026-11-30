@@ -39,19 +39,12 @@ DOCKER_IMAGES_AXLEARN = [(
 
 # Valid models and sizes for current Maxtext Repository.
 MODELS = {
-    "deepseek2",
     "deepseek3",
-    "gemma",
-    "gemma2",
     "gemma3",
     "gpt",
-    "gpt3",
-    "llama2",
-    "llama3",
     "llama3.1",
     "llama3.3",
     "llama4",
-    "mistral",
     "qwen3",
 }
 
