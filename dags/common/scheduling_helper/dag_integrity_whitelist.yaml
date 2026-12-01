@@ -23,7 +23,6 @@ whitelisted_dags:
 - a3ultra_recipes_llama3-1-405b_nemo
 - a3ultra_recipes_llama3-1-70b_maxtext
 - a3ultra_recipes_llama3-1-70b_nemo
-- a3ultra_recipes_mixtral-8x7b_maxtext
 - a3ultra_recipes_mixtral-8x7b_nemo
 - a3ultra_recipes_two_node_nemo
 - a4_recipes_llama3-1-405b_maxtext
@@ -48,11 +47,8 @@ whitelisted_dags:
 - jax_ai_image_candidate_tpu_e2e
 - jax_ai_image_tpu_e2e
 - jax_functional_tests
-- jetstream_benchmark_serving
-- jetstream_e2e_inference
 - jetstream_pytorch_inference
 - maxdiffusion_tpu_e2e
-- maxtext-inference-microbenchmark
 - maxtext_aqtp_version_sweep_gke_example_dag
 - maxtext_checkpointing
 - maxtext_configs_aot
@@ -72,8 +68,6 @@ whitelisted_dags:
 - maxtext_emc_save_gcs
 - maxtext_goodput_functional_e2e
 - maxtext_gpu_end_to_end
-- maxtext_gpu_inference
-- maxtext_inference_offline_benchmark
 - maxtext_moe_tpu_e2e
 - maxtext_mtc_orbax_res_local
 - maxtext_mtc_orbax_save_gcs
@@ -101,8 +95,6 @@ whitelisted_dags:
 - new_internal_a3mega_llama3.1-8b_16gpus_fp8_maxtext
 - new_internal_a3mega_llama3.1-8b_8gpus_bf16_maxtext
 - new_internal_a3mega_llama3.1-8b_8gpus_fp8_maxtext
-- new_internal_a3mega_mixtral-8x7b_16gpus_bf16_maxtext
-- new_internal_a3mega_mixtral-8x7b_8gpus_bf16_maxtext
 - new_internal_a3ultra_llama3.1-405b_256gpus_bf16_maxtext
 - new_internal_a3ultra_llama3.1-405b_256gpus_fp8_maxtext
 - new_internal_a3ultra_llama3.1-70b_256gpus_bf16_maxtext
@@ -111,8 +103,6 @@ whitelisted_dags:
 - new_internal_a3ultra_llama3.1-8b_16gpus_fp8_maxtext
 - new_internal_a3ultra_llama3.1-8b_8gpus_bf16_maxtext
 - new_internal_a3ultra_llama3.1-8b_8gpus_fp8_maxtext
-- new_internal_a3ultra_mixtral-8x7b_16gpus_bf16_maxtext
-- new_internal_a3ultra_mixtral-8x7b_8gpus_bf16_maxtext
 - new_internal_a4_llama3.1-405b_256gpus_bf16_maxtext
 - new_internal_a4_llama3.1-405b_256gpus_fp8_maxtext
 - new_internal_a4_llama3.1-70b_256gpus_bf16_maxtext
@@ -121,14 +111,11 @@ whitelisted_dags:
 - new_internal_a4_llama3.1-8b_16gpus_fp8_maxtext
 - new_internal_a4_llama3.1-8b_8gpus_bf16_maxtext
 - new_internal_a4_llama3.1-8b_8gpus_fp8_maxtext
-- new_internal_a4_mixtral-8x7b_16gpus_bf16_maxtext
-- new_internal_a4_mixtral-8x7b_8gpus_bf16_maxtext
 - new_internal_backill_a3mega
 - new_internal_backill_a3ultra
 - new_internal_cleanup_a3mega
 - new_internal_cleanup_a3ultra
 - new_internal_cleanup_a4
-- new_internal_inference_a3mega_llama2-70b_8gpus_bf16_maxtext
 - new_internal_stable_release_a3mega_llama3.1-405b_512gpus_bf16_maxtext
 - new_internal_stable_release_a3mega_llama3.1-405b_512gpus_fp8_maxtext
 - new_internal_stable_release_a3mega_llama3.1-70b_256gpus_bf16_maxtext
@@ -137,8 +124,6 @@ whitelisted_dags:
 - new_internal_stable_release_a3mega_llama3.1-8b_16gpus_fp8_maxtext
 - new_internal_stable_release_a3mega_llama3.1-8b_8gpus_bf16_maxtext
 - new_internal_stable_release_a3mega_llama3.1-8b_8gpus_fp8_maxtext
-- new_internal_stable_release_a3mega_mixtral-8x7b_16gpus_bf16_maxtext
-- new_internal_stable_release_a3mega_mixtral-8x7b_8gpus_bf16_maxtext
 - new_internal_stable_release_a3ultra_llama3.1-405b_256gpus_bf16_maxtext
 - new_internal_stable_release_a3ultra_llama3.1-405b_256gpus_fp8_maxtext
 - new_internal_stable_release_a3ultra_llama3.1-70b_256gpus_bf16_maxtext
@@ -150,8 +135,6 @@ whitelisted_dags:
 - new_internal_stable_release_a3ultra_llama3.1-8b_8gpus_bf16_nemo
 - new_internal_stable_release_a3ultra_llama3.1-8b_8gpus_fp8_maxtext
 - new_internal_stable_release_a3ultra_llama3.1-8b_8gpus_fp8_nemo
-- new_internal_stable_release_a3ultra_mixtral-8x7b_16gpus_bf16_maxtext
-- new_internal_stable_release_a3ultra_mixtral-8x7b_8gpus_bf16_maxtext
 - new_internal_stable_release_a4_llama3.1-405b_256gpus_bf16_maxtext
 - new_internal_stable_release_a4_llama3.1-405b_256gpus_fp8_maxtext
 - new_internal_stable_release_a4_llama3.1-70b_256gpus_bf16_maxtext
@@ -160,8 +143,6 @@ whitelisted_dags:
 - new_internal_stable_release_a4_llama3.1-8b_16gpus_fp8_maxtext
 - new_internal_stable_release_a4_llama3.1-8b_8gpus_bf16_maxtext
 - new_internal_stable_release_a4_llama3.1-8b_8gpus_fp8_maxtext
-- new_internal_stable_release_a4_mixtral-8x7b_16gpus_bf16_maxtext
-- new_internal_stable_release_a4_mixtral-8x7b_8gpus_bf16_maxtext
 - on_failure_actions_trigger
 - pathways_maxtext_v5e_configs_perf
 - project_bite_gpu_e2e

@@ -353,6 +353,7 @@ with models.DAG(
               cluster_name=training_cluster.name,
               namespace=training_cluster.namespace,
               test_name=f"{model} {mode}",
+              blocking=True,
           )
 
           # Reads the Pathways images while the workload runs: its pods are

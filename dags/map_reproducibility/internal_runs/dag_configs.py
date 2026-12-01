@@ -43,20 +43,6 @@ DAG_CONFIGS_MEGA = {
         "nightly_schedule": "0 13 * * 2,3,4,6",
         "release_schedule": "15 9 * * 2,3,4,6",
     },
-    "recipes/a3mega/a3mega_mixtral-8x7b_8gpus_bf16_maxtext.yaml": {
-        "timeout_minutes": 15,
-        "backfill_group_nightly": 1,
-        "backfill_group_release": 1,
-        "nightly_schedule": "30 11 * * 2,3,4,6",
-        "release_schedule": "45 8 * * 2,3,4,6",
-    },
-    "recipes/a3mega/a3mega_mixtral-8x7b_16gpus_bf16_maxtext.yaml": {
-        "timeout_minutes": 15,
-        "backfill_group_nightly": 1,
-        "backfill_group_release": 1,
-        "nightly_schedule": "30 21 * * 2,3,4,6",
-        "release_schedule": "15 10 * * 2,3,4,6",
-    },
     "recipes/a3mega/a3mega_llama3.1-70b_256gpus_bf16_maxtext.yaml": {
         "timeout_minutes": 25,
         "backfill_group_nightly": 2,
@@ -116,20 +102,6 @@ DAG_CONFIGS_ULTRA = {
         "nightly_schedule": "45 8 * * 2,3,4,6",
         "release_schedule": "0 5 * * 2,3,4,6",
     },
-    "recipes/a3ultra/a3ultra_mixtral-8x7b_8gpus_bf16_maxtext.yaml": {
-        "timeout_minutes": 15,
-        "backfill_group_nightly": 1,
-        "backfill_group_release": 1,
-        "nightly_schedule": "15 7 * * 2,3,4,6",
-        "release_schedule": "30 9 * * 2,3,4,6",
-    },
-    "recipes/a3ultra/a3ultra_mixtral-8x7b_16gpus_bf16_maxtext.yaml": {
-        "timeout_minutes": 15,
-        "backfill_group_nightly": 1,
-        "backfill_group_release": 1,
-        "nightly_schedule": "15 4 * * 2,3,4,6",
-        "release_schedule": "30 3 * * 2,3,4,6",
-    },
     "recipes/a3ultra/a3ultra_llama3.1-70b_256gpus_bf16_maxtext.yaml": {
         "timeout_minutes": 20,
         "backfill_group_nightly": 2,
@@ -181,18 +153,6 @@ DAG_CONFIGS_A4 = {
         "schedule": Schedule.WEEKDAY_PDT_12AM_EXCEPT_THURSDAY,
     },
     "recipes/a4/a4_llama3.1-8b_16gpus_fp8_maxtext.yaml": {
-        "timeout_minutes": 15,
-        "backfill_group_nightly": 1,
-        "backfill_group_release": 1,
-        "schedule": Schedule.WEEKDAY_PDT_12AM_EXCEPT_THURSDAY,
-    },
-    "recipes/a4/a4_mixtral-8x7b_8gpus_bf16_maxtext.yaml": {
-        "timeout_minutes": 15,
-        "backfill_group_nightly": 1,
-        "backfill_group_release": 1,
-        "schedule": Schedule.WEEKDAY_PDT_12AM_EXCEPT_THURSDAY,
-    },
-    "recipes/a4/a4_mixtral-8x7b_16gpus_bf16_maxtext.yaml": {
         "timeout_minutes": 15,
         "backfill_group_nightly": 1,
         "backfill_group_release": 1,
