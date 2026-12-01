@@ -60,8 +60,6 @@ SECRET_ENV = {"HF_TOKEN": "HF_TOKEN"}
 # before it starts.
 WORKLOAD_PROVISION_TIMEOUT = datetime.timedelta(hours=4)
 
-# The HF -> GCS download runs once per model on a CPU node, before the TPU
-# jobs of that model.
 HF_TO_GCS_CLUSTER = GkeClusters.CPU_N2_HIGHMEM_64_CLUSTER
 HF_TO_GCS_TIME_OUT_IN_MIN = 180
 
@@ -203,13 +201,11 @@ def create_hf_to_gcs_task_group(
   with TaskGroup(group_id=f"hf-to-gcs-{safe_model}") as hf_to_gcs_group:
     local_log = "/tmp/hf_to_gcs.log"
     log_gcs = f"{hf_to_gcs_output_dir(model_name)}/hf_to_gcs.log"
-    prestage_cmd = " && ".join(
-        safetensors_util.build_prestage_cmds(
-            hf_repo=hf_repo,
-            gcs_cache_dir=shared_hf_gcs_cache_dir(hf_repo),
-            timing_out=hf_to_gcs_timing_path(model_name),
-            force_download_expr=FORCE_DOWNLOAD_TEMPLATE,
-        )
+    prestage_cmd = safetensors_util.build_prestage_cmd(
+        hf_repo=hf_repo,
+        gcs_cache_dir=shared_hf_gcs_cache_dir(hf_repo),
+        timing_out=hf_to_gcs_timing_path(model_name),
+        force_download_expr=FORCE_DOWNLOAD_TEMPLATE,
     )
     hf_to_gcs_cmds = (
         safetensors_util.stage_remote_util_cmd(),
@@ -224,7 +220,8 @@ def create_hf_to_gcs_task_group(
         docker_image="{{ params.docker_image }}",
         cluster=HF_TO_GCS_CLUSTER,
         test_owner=owner,
-        priority="medium",
+        priority="very-high",
+        max_restart=3,
         use_gcluster=True,
     ).run(skip_post_process=True)
   return hf_to_gcs_group
@@ -283,22 +280,16 @@ def create_safetensors_comparison_task_group(
     to_maxtext_step0_ckpt = f"{to_maxtext_dir}/0/items"
 
     train_ref_dir = f"{base_dir}/train_to_maxtext"
-    train_ref_run = "run"
-    train_ref_step0_ckpt = (
-        f"{train_ref_dir}/{train_ref_run}/checkpoints/0/items"
-    )
+    train_ref_step0_ckpt = f"{train_ref_dir}/run/checkpoints/0/items"
     train_ref_trained_ckpt = (
-        f"{train_ref_dir}/{train_ref_run}/checkpoints/{trained_step}/items"
+        f"{train_ref_dir}/run/checkpoints/{trained_step}/items"
     )
     ref_metrics_gcs = f"{train_ref_dir}/metrics_to_maxtext.txt"
 
     train_dyn_dir = f"{base_dir}/train_safetensors_dynamic"
-    train_dyn_run = "run"
-    train_dyn_step0_ckpt = (
-        f"{train_dyn_dir}/{train_dyn_run}/checkpoints/0/items"
-    )
+    train_dyn_step0_ckpt = f"{train_dyn_dir}/run/checkpoints/0/items"
     train_dyn_trained_ckpt = (
-        f"{train_dyn_dir}/{train_dyn_run}/checkpoints/{trained_step}/items"
+        f"{train_dyn_dir}/run/checkpoints/{trained_step}/items"
     )
     dyn_metrics_gcs = f"{train_dyn_dir}/metrics_safetensors_dynamic.txt"
 
@@ -339,22 +330,22 @@ def create_safetensors_comparison_task_group(
         f"{base_train_flags}{ref_ckpt_save_flags}{extra_flags_str}"
     )
 
-    # `safetensors_dynamic` workflow (always runs)
     dyn_local_log = "/tmp/safetensors_dynamic.log"
-    # The model's `hf-to-gcs` job wrote the download timing of this run.
     prestage_timing_gcs = hf_to_gcs_timing_path(model)
-    dyn_pod0_prep = (
-        (
-            f"if gsutil ls {train_dyn_dir} >/dev/null 2>&1; then "
-            f"gsutil -m rm -rf {train_dyn_dir} || true; "
-            "fi"
-        ),
-        # No download on the TPU job: fail early when the cache is not ready.
-        *safetensors_util.build_prestage_cmds(
-            hf_repo=hf_repo,
-            gcs_cache_dir=shared_hf_gcs_cache,
-            verify_only=True,
-        ),
+    # No pod of this job waits for a marker of pod 0, so a restarted job cannot
+    # trip over the marker of an earlier attempt. Pod 0 clears the output of an
+    # earlier attempt before it joins the other hosts, and nothing reads that
+    # directory before all hosts have joined.
+    dyn_clear_output_cmd = (
+        f"if {safetensors_util.POD0_CONDITION} && "
+        f"gsutil ls {train_dyn_dir} >/dev/null 2>&1; then "
+        f"gsutil -m rm -rf {train_dyn_dir} || true; "
+        "fi"
+    )
+    dyn_verify_cache_cmd = safetensors_util.build_prestage_cmd(
+        hf_repo=hf_repo,
+        gcs_cache_dir=shared_hf_gcs_cache,
+        verify_only=True,
     )
 
     stage_summary_cmd = safetensors_util.build_stage_summary_cmd(
@@ -381,8 +372,6 @@ def create_safetensors_comparison_task_group(
         f"--gcs_cache_dir={shared_hf_gcs_cache}"
     )
 
-    # With `skip_training` the job loads the weights with the same MaxText
-    # flags and stops; there is no metrics file to upload.
     dyn_program = (
         f"python3 {safetensors_util.REMOTE_UTIL_PATH} load"
         if spec.skip_training
@@ -407,17 +396,13 @@ def create_safetensors_comparison_task_group(
         safetensors_util.pod0_upload_log_trap_cmd(
             dyn_local_log, dyn_log_gcs, on_exit_cmd=stage_summary_trap_cmd
         ),
-        safetensors_util.pod0_tee_cmd(
-            safetensors_util.pod0_barrier_cmd(
-                dyn_pod0_prep, f"{markers_dir}/safetensors_dynamic_prep.done"
-            ),
-            dyn_local_log,
-        ),
+        dyn_clear_output_cmd,
+        safetensors_util.pod0_tee_cmd(dyn_verify_cache_cmd, dyn_local_log),
         safetensors_util.pod0_tee_cmd(
             f"{dyn_program} "
             f"{dyn_train_flags} "
             f"base_output_directory={train_dyn_dir} "
-            f"run_name={train_dyn_run} "
+            "run_name=run "
             f"load_parameters_path={dyn_load_parameters_path} "
             "source_checkpoint_layout=safetensors_dynamic "
             "metrics_file=/tmp/metrics_safetensors_dynamic.txt",
@@ -432,6 +417,8 @@ def create_safetensors_comparison_task_group(
         test_name="safetensors-dyn",
         workload_provision_timeout=WORKLOAD_PROVISION_TIMEOUT,
         run_model_cmds=safetensors_dynamic_cmds,
+        max_restart=3,
+        restart_on_exit_codes=[137, 143],
         secret_env=SECRET_ENV,
         docker_image="{{ params.docker_image }}",
         cluster=cluster,
@@ -489,7 +476,7 @@ def create_safetensors_comparison_task_group(
           "python3 -m maxtext.trainers.pre_train.train "
           f"{ref_train_flags} "
           f"base_output_directory={train_ref_dir} "
-          f"run_name={train_ref_run} "
+          "run_name=run "
           f"load_parameters_path={to_maxtext_step0_ckpt} "
           "metrics_file=/tmp/metrics_ref.jsonl"
       )
@@ -545,11 +532,10 @@ def create_safetensors_comparison_task_group(
           "max_target_length=512 "
           "enable_checkpointing=true "
           "async_checkpointing=false "
-          # Slices can start minutes apart; the 300 s default is too short.
           "jax_distributed_initialization_timeout="
           f"{JAX_DISTRIBUTED_INIT_TIMEOUT_SEC}{extra_flags_str}"
       )
-      raw_compare_cmds = safetensors_util.build_compare_cmds(
+      compare_cmd = safetensors_util.build_compare_cmd(
           to_maxtext_ckpt=to_maxtext_step0_ckpt,
           ref_step0_ckpt=train_ref_step0_ckpt,
           dyn_step0_ckpt=train_dyn_step0_ckpt,
@@ -573,7 +559,7 @@ def create_safetensors_comparison_task_group(
           'export LIBTPU_INIT_ARGS="--xla_tpu_scoped_vmem_limit_kib=20480"',
           safetensors_util.stage_remote_util_cmd(),
           safetensors_util.pod0_upload_log_trap_cmd(cmp_local_log, cmp_log_gcs),
-          safetensors_util.pod0_tee_cmd(raw_compare_cmds[1], cmp_local_log),
+          safetensors_util.pod0_tee_cmd(compare_cmd, cmp_local_log),
       )
 
       compare_checkpoints_task = gke_config.get_gke_config(

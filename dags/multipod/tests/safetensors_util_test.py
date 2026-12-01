@@ -172,7 +172,10 @@ class SafetensorsUtilTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
-    safetensors_util.clear_caches()
+    # pylint: disable=protected-access
+    safetensors_util._get_leaf_stats_fn.cache_clear()
+    safetensors_util._encoded_module_source.cache_clear()
+    # pylint: enable=protected-access
 
   def test_stage_remote_util_cmd_roundtrip_and_zero_arg_execution(self):
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -192,14 +195,7 @@ class SafetensorsUtilTest(unittest.TestCase):
       )
       self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
-      # `require_remote_util_cmd` passes once the module is staged
-      guard = safetensors_util.require_remote_util_cmd(str(staged_path))
-      self.assertEqual(
-          subprocess.run(["bash", "-c", guard], check=False).returncode, 0
-      )
-
-      # A corrupted payload fails loudly and leaves no file behind, and the
-      # guard then reports that the module is not staged.
+      # A corrupted payload fails loudly and leaves no file behind
       broken_path = pathlib.Path(tmp_dir) / "broken_util.py"
       broken_cmd = safetensors_util.stage_remote_util_cmd(str(broken_path))
       encoded = safetensors_util._encoded_module_source()  # pylint: disable=protected-access
@@ -212,18 +208,6 @@ class SafetensorsUtilTest(unittest.TestCase):
       )
       self.assertNotEqual(broken.returncode, 0)
       self.assertFalse(broken_path.exists())
-      missing_guard = subprocess.run(
-          [
-              "bash",
-              "-c",
-              safetensors_util.require_remote_util_cmd(str(broken_path)),
-          ],
-          capture_output=True,
-          text=True,
-          check=False,
-      )
-      self.assertNotEqual(missing_guard.returncode, 0)
-      self.assertIn("is not staged", missing_guard.stderr)
 
   def test_workload_commands_fit_in_one_argument(self):
     # The whole workload command is passed to `gcluster` as one `--command=`
@@ -309,7 +293,6 @@ class SafetensorsUtilTest(unittest.TestCase):
           "prestage",
           "--hf_repo=Qwen/Qwen3-0.6B",
           "--gcs_cache_dir=gs://test-bkt/output/hf_cache/Qwen_Qwen3-0.6B",
-          "--max_workers=2",
           f"--timing_out={cold_timing}",
       ])
 
@@ -398,7 +381,6 @@ class SafetensorsUtilTest(unittest.TestCase):
           "prestage",
           "--hf_repo=Qwen/Qwen3-0.6B",
           "--gcs_cache_dir=gs://test-bkt/output/hf_cache/Qwen_Qwen3-0.6B",
-          "--lock_stale_sec=60",
       ])
     self.assertIn(
         "output/hf_cache/Qwen_Qwen3-0.6B/model.safetensors", bkt.blobs
@@ -440,12 +422,10 @@ class SafetensorsUtilTest(unittest.TestCase):
             "summarize_stages",
             f"--dyn_log={dyn_log}",
             f"--prestage_timing={prestage_json}",
-            f"--ref_log={ref_log}",
             f"--out={summary_out}",
             "--weight_dtype=bfloat16",
             "--to_maxtext_save_dtype=bfloat16",
             "--dyn_log_gcs=gs://bkt/logs/safetensors_dynamic.log",
-            "--ref_log_gcs=gs://bkt/logs/to_maxtext.log",
         ])
 
       stage_summary = json.loads(summary_out.read_text(encoding="utf-8"))
@@ -455,7 +435,6 @@ class SafetensorsUtilTest(unittest.TestCase):
               "safetensors_dynamic_log": (
                   "gs://bkt/logs/safetensors_dynamic.log"
               ),
-              "to_maxtext_log": "gs://bkt/logs/to_maxtext.log",
           },
       )
       self.assertEqual(
@@ -464,10 +443,6 @@ class SafetensorsUtilTest(unittest.TestCase):
               "safetensors_dynamic_log": (
                   "https://console.cloud.google.com/storage/browser/_details/"
                   "bkt/logs/safetensors_dynamic.log"
-              ),
-              "to_maxtext_log": (
-                  "https://console.cloud.google.com/storage/browser/_details/"
-                  "bkt/logs/to_maxtext.log"
               ),
           },
       )
@@ -493,7 +468,12 @@ class SafetensorsUtilTest(unittest.TestCase):
       self.assertEqual(dyn["in_memory_transform_seconds"], 6.2)
       self.assertEqual(dyn["total_dynamic_load_seconds"], 24.74)
 
-      to_mt = stage_summary["to_maxtext"]
+      # `summarize_stages` leaves the `to_maxtext` block to `compare`, which
+      # parses the `to_maxtext` log
+      self.assertIsNone(stage_summary["to_maxtext"])
+      to_mt = safetensors_util.parse_to_maxtext_log(
+          ref_log.read_text(encoding="utf-8")
+      )
       self.assertEqual(to_mt["hf_download_seconds"], 52.1)
       self.assertEqual(to_mt["offline_convert_transform_seconds"], 30.0)
       self.assertEqual(to_mt["offline_convert_save_orbax_seconds"], 180.0)
@@ -581,19 +561,19 @@ class SafetensorsUtilTest(unittest.TestCase):
           safetensors_util.read_hf_dtypes(cache_dir), {"BF16": 3, "F32": 1}
       )
       self.assertEqual(
-          safetensors_util.format_dtype_line(
-              safetensors_util.build_dtype_record(
-                  {"BF16": 723}, "bfloat16", "bfloat16"
-              )
-          ),
+          safetensors_util.format_dtype_line({
+              "hf_checkpoint": {"BF16": 723},
+              "weight_dtype": "bfloat16",
+              "to_maxtext_save_dtype": "bfloat16",
+          }),
           "[dtype] hf=BF16 weight=bfloat16 save=bfloat16",
       )
       self.assertEqual(
-          safetensors_util.format_dtype_line(
-              safetensors_util.build_dtype_record(
-                  {"BF16": 3, "F32": 1}, "bfloat16", "float32"
-              )
-          ),
+          safetensors_util.format_dtype_line({
+              "hf_checkpoint": {"BF16": 3, "F32": 1},
+              "weight_dtype": "bfloat16",
+              "to_maxtext_save_dtype": "float32",
+          }),
           "[dtype] hf=BF16:3,F32:1 weight=bfloat16 save=float32",
       )
 
@@ -1013,6 +993,13 @@ class SafetensorsUtilTest(unittest.TestCase):
       with self.subTest(test_name=test_name):
         self.assertEqual(
             kwargs["workload_provision_timeout"], datetime.timedelta(hours=4)
+        )
+        # Only `safetensors-dyn` is safe to restart, and only after a kill
+        # from outside (137 = SIGKILL, 143 = SIGTERM)
+        is_dyn = test_name == "safetensors-dyn"
+        self.assertEqual(kwargs.get("max_restart", 0), 3 if is_dyn else 0)
+        self.assertEqual(
+            kwargs.get("restart_on_exit_codes"), [137, 143] if is_dyn else None
         )
     # The timeout reaches the task that waits for the workload to start
     start_tasks = [
@@ -1471,8 +1458,26 @@ class SafetensorsUtilTest(unittest.TestCase):
         rendered_e2e,
     )
     self.assertIn("safetensors-dynamic-20261027T060000", rendered_e2e)
-    self.assertIn("safetensors_dynamic_prep.done", rendered_e2e)
-    self.assertNotIn("sd_dyn_prep.done", rendered_e2e)
+    # `safetensors-dyn` has no pod-0 marker (a restart would find the marker
+    # of the earlier attempt): every pod checks the cache itself, and only
+    # pod 0 clears the old output. `to-mt` still waits for its conversion.
+    self.assertNotIn("prep.done", rendered_e2e)
+    self.assertNotIn("Waiting for pod 0 marker", rendered_e2e)
+    clear_cmd, verify_cmd = (
+        jinja2.Template(c).render(
+            params={"run_name": "unit-run-01"}, ts_nodash="20261027T060000"
+        )
+        for c in captured_cmds[0][1][4:6]
+    )
+    self.assertTrue(
+        clear_cmd.startswith(f"if {safetensors_util.POD0_CONDITION} && ")
+    )
+    self.assertIn("unit-run-01/train_safetensors_dynamic", clear_cmd)
+    self.assertNotIn("--verify_only", clear_cmd)
+    # The cache check runs on every pod: once teed on pod 0, once plain
+    self.assertEqual(verify_cmd.count("prestage --hf_repo="), 2)
+    self.assertEqual(verify_cmd.count("--verify_only"), 2)
+    self.assertIn("to_maxtext_prep.done", "\n".join(captured_cmds[1][1]))
     self.assertNotIn("--force_download", rendered_e2e)
     self.assertIn("--verify_only", rendered_e2e)
     # Slices can start minutes apart, so every training command waits longer
@@ -1596,6 +1601,8 @@ class SafetensorsUtilTest(unittest.TestCase):
     self.assertEqual(kwargs["cluster"].name, "shared-n2-standard-64")
     self.assertTrue(kwargs["use_gcluster"])
     self.assertEqual(kwargs["time_out_in_min"], 180)
+    self.assertEqual(kwargs["priority"], "very-high")
+    self.assertEqual(kwargs["max_restart"], 3)
     self.assertEqual(hf_group.group_id, "hf-to-gcs-llama3_1-70b")
 
     cmds = "\n".join(kwargs["run_model_cmds"])
@@ -1776,62 +1783,44 @@ class SafetensorsUtilTest(unittest.TestCase):
         ),
     )
 
-  def test_to_maxtext_log_with_gcs_copy_instead_of_hf_download(self):
-    # `to_maxtext` can take its input from a GCS copy; that time is then the
-    # first step of its end-to-end total, like the Hugging Face download.
-    copied = safetensors_util.parse_to_maxtext_log(
-        "[to_maxtext] GCS copy to local completed in 30.5s\n"
-        "Elapse for transform: 1.00 min\n"
+  def test_to_maxtext_log_without_download_line(self):
+    # No download line (or a malformed log): the totals stay defined
+    no_download = safetensors_util.parse_to_maxtext_log(
         "Overall Elapse: 2.00 min\n"
     )
-    self.assertIsNone(copied["hf_download_seconds"])
-    self.assertEqual(copied["gcs_to_local_seconds"], 30.5)
-    self.assertEqual(copied["total_no_step1_seconds"], 120.0)
-    self.assertEqual(copied["total_e2e_seconds"], 150.5)
-    # A Hugging Face download still takes precedence when both are logged
-    both = safetensors_util.parse_to_maxtext_log(
-        "[to_maxtext] HF snapshot_download completed in 10.00s\n"
-        "[to_maxtext] GCS copy to local completed in 30.5s\n"
-        "Overall Elapse: 2.00 min\n"
-    )
-    self.assertEqual(both["hf_download_seconds"], 10.0)
-    self.assertEqual(both["total_e2e_seconds"], 130.0)
-    # Neither line (or a malformed log): no first step, totals stay defined
-    neither = safetensors_util.parse_to_maxtext_log(
-        "Overall Elapse: 2.00 min\n"
-    )
-    self.assertIsNone(neither["hf_download_seconds"])
-    self.assertIsNone(neither["gcs_to_local_seconds"])
-    self.assertEqual(neither["total_e2e_seconds"], 120.0)
+    self.assertIsNone(no_download["hf_download_seconds"])
+    self.assertEqual(no_download["total_no_step1_seconds"], 120.0)
+    self.assertEqual(no_download["total_e2e_seconds"], 120.0)
+    self.assertNotIn("gcs_to_local_seconds", no_download)
     empty = safetensors_util.parse_to_maxtext_log("")
-    self.assertIsNone(empty["gcs_to_local_seconds"])
+    self.assertIsNone(empty["hf_download_seconds"])
     self.assertIsNone(empty["total_e2e_seconds"])
 
   def test_prestage_cmds_verify_only_and_gcs_paths_keep_jinja(self):
     jinja_uri = (
         "gs://bkt/{{ params.run_name if params.run_name else 'x' }}/t.json"
     )
-    cmd = safetensors_util.build_prestage_cmds(
+    cmd = safetensors_util.build_prestage_cmd(
         hf_repo="org/model",
         gcs_cache_dir="gs://bkt/cache/org_model",
         timing_out=jinja_uri,
         force_download_expr="{{ force }}",
-    )[-1]
+    )
     # A gs:// URI is not shell-quoted, so its Jinja template still renders
     self.assertIn(f"--timing_out={jinja_uri} {{{{ force }}}}", cmd)
-    local = safetensors_util.build_prestage_cmds(
+    local = safetensors_util.build_prestage_cmd(
         hf_repo="org/model",
         gcs_cache_dir="gs://bkt/cache/org_model",
         timing_out="/tmp/my timing.json",
-    )[-1]
+    )
     self.assertIn("--timing_out='/tmp/my timing.json'", local)
-    verify = safetensors_util.build_prestage_cmds(
+    verify = safetensors_util.build_prestage_cmd(
         hf_repo="org/model",
         gcs_cache_dir="gs://bkt/cache/org_model",
         timing_out=jinja_uri,
         force_download_expr="--force_download",
         verify_only=True,
-    )[-1]
+    )
     self.assertTrue(verify.endswith("--verify_only"))
     self.assertNotIn("--timing_out", verify)
     self.assertNotIn("--force_download", verify)
@@ -1958,8 +1947,6 @@ fi
       barrier_cmd = safetensors_util.pod0_barrier_cmd(
           ("exit 23",),
           "gs://bkt/prep.done",
-          poll_attempts=5,
-          poll_interval_sec=0,
       )
       env_pod0 = {
           **os.environ,

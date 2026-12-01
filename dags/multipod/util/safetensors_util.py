@@ -16,8 +16,8 @@
 
 This module serves two roles without embedding multiline script strings:
 1. Airflow DAG command builders (`pod0_barrier_cmd`, `pod0_upload_log_trap_cmd`,
-   `pod0_tee_cmd`, `build_prestage_cmds`, `build_stage_summary_cmd`,
-   `build_compare_cmds`) imported by `maxtext_e2e_tpu_safetensors_dynamic.py`,
+   `pod0_tee_cmd`, `build_prestage_cmd`, `build_stage_summary_cmd`,
+   `build_compare_cmd`) imported by `maxtext_e2e_tpu_safetensors_dynamic.py`,
    which stages this standalone Python file onto remote TPU pods
    (`stage_remote_util_cmd`).
 2. Remote TPU pod CLI (`/tmp/safetensors_util.py`) supporting subcommands:
@@ -110,6 +110,12 @@ POD0_CONDITION = (
     '"${TPU_WORKER_ID:-${JOB_COMPLETION_INDEX:-0}}" == "0" ]]'
 )
 REMOTE_UTIL_PATH = "/tmp/safetensors_util.py"
+# The other pods wait up to 2 hours for the marker of pod 0.
+_BARRIER_POLL_ATTEMPTS = 720
+_BARRIER_POLL_INTERVAL_SEC = 10
+_PRESTAGE_MAX_WORKERS = 8
+_PRESTAGE_LOCK_STALE_SEC = 2700
+_PRESTAGE_WAIT_TIMEOUT_SEC = 3600
 _MAX_SAFETENSORS_HEADER_BYTES = 512 * 1024 * 1024
 
 
@@ -131,8 +137,7 @@ def stage_remote_util_cmd(remote_path: str = REMOTE_UTIL_PATH) -> str:
   """Returns a shell command that materializes this module on a remote pod.
 
   The module is embedded in the workload command line, which the kernel caps
-  at ~128 KiB per argument, so emit this once per workload and let later steps
-  rely on `require_remote_util_cmd`.
+  at ~128 KiB per argument, so emit this once per workload.
   """
   encoded = _encoded_module_source()
   return (
@@ -141,22 +146,7 @@ def stage_remote_util_cmd(remote_path: str = REMOTE_UTIL_PATH) -> str:
   )
 
 
-def require_remote_util_cmd(remote_path: str = REMOTE_UTIL_PATH) -> str:
-  """Returns a cheap guard that fails if this module was not staged."""
-  quoted = shlex.quote(remote_path)
-  return (
-      f"{{ test -s {quoted} || "
-      f"{{ echo '[safetensors_util] {remote_path} is not staged' >&2; "
-      "false; }; }"
-  )
-
-
-def pod0_barrier_cmd(
-    pod0_cmds: tuple[str, ...],
-    marker_gcs: str,
-    poll_attempts: int = 720,
-    poll_interval_sec: int = 10,
-) -> str:
+def pod0_barrier_cmd(pod0_cmds: tuple[str, ...], marker_gcs: str) -> str:
   """Runs `pod0_cmds` on slice 0 / worker 0 and syncs all pods via GCS."""
   joined_pod0 = " && ".join(pod0_cmds)
   fail_marker_gcs = f"{marker_gcs}.failed"
@@ -172,12 +162,12 @@ def pod0_barrier_cmd(
       "fi; "
       "else "
       f'echo "Waiting for pod 0 marker {marker_gcs}..."; '
-      f"for _ in $(seq 1 {poll_attempts}); do "
+      f"for _ in $(seq 1 {_BARRIER_POLL_ATTEMPTS}); do "
       f"gsutil -q stat {marker_gcs} 2>/dev/null && break; "
       f"if gsutil -q stat {fail_marker_gcs} 2>/dev/null; then "
       f'echo "Pod 0 prep failed ({fail_marker_gcs}); aborting." >&2; exit 1; '
       "fi; "
-      f"sleep {poll_interval_sec}; "
+      f"sleep {_BARRIER_POLL_INTERVAL_SEC}; "
       "done; "
       f"gsutil -q stat {marker_gcs}; "
       "fi"
@@ -239,15 +229,14 @@ def _quote_path(path: str) -> str:
   return path if path.startswith("gs://") else shlex.quote(path)
 
 
-def build_prestage_cmds(
+def build_prestage_cmd(
     hf_repo: str,
     gcs_cache_dir: str,
     timing_out: str | None = None,
     force_download_expr: str = "",
-    remote_path: str = REMOTE_UTIL_PATH,
     verify_only: bool = False,
-) -> tuple[str, ...]:
-  """Builds shell commands to cache HF shards to GCS (util pre-staged).
+) -> str:
+  """Builds the shell command that caches HF shards to GCS.
 
   With `verify_only` the command downloads nothing: it only checks that the
   shared GCS cache is complete and fails when it is not.
@@ -256,13 +245,10 @@ def build_prestage_cmds(
   force_arg = f" {force_download_expr}" if force_download_expr else ""
   mode_args = " --verify_only" if verify_only else f"{timing_arg}{force_arg}"
   return (
-      require_remote_util_cmd(remote_path),
-      (
-          f"python3 {shlex.quote(remote_path)} prestage "
-          f"--hf_repo={shlex.quote(hf_repo)} "
-          f"--gcs_cache_dir={shlex.quote(gcs_cache_dir)}"
-          f"{mode_args}"
-      ),
+      f"python3 {REMOTE_UTIL_PATH} prestage "
+      f"--hf_repo={shlex.quote(hf_repo)} "
+      f"--gcs_cache_dir={shlex.quote(gcs_cache_dir)}"
+      f"{mode_args}"
   )
 
 
@@ -275,44 +261,34 @@ def build_stage_summary_cmd(
     dyn_log_gcs: str,
     prestage_timing: str = "",
     gcs_cache_dir: str = "",
-    ref_log: str = "",
-    ref_log_gcs: str = "",
     require_timings: bool = False,
-    remote_path: str = REMOTE_UTIL_PATH,
 ) -> str:
   """Builds a Pod-0 command that parses stage timings and writes JSON to GCS.
 
   With `require_timings` the command fails when the log has no
   `safetensors_dynamic` timings.
   """
-  stage_cmd = require_remote_util_cmd(remote_path)
-  optional_flags = []
+  optional_flags = ""
   if prestage_timing:
-    optional_flags.append(f"--prestage_timing={_quote_path(prestage_timing)}")
+    optional_flags += f" --prestage_timing={_quote_path(prestage_timing)}"
   if gcs_cache_dir:
-    optional_flags.append(f"--gcs_cache_dir={gcs_cache_dir}")
-  if ref_log:
-    optional_flags.append(f"--ref_log={shlex.quote(ref_log)}")
-  if ref_log_gcs:
-    optional_flags.append(f"--ref_log_gcs={ref_log_gcs}")
+    optional_flags += f" --gcs_cache_dir={gcs_cache_dir}"
   if require_timings:
-    optional_flags.append("--require_timings")
-  opt_str = (" " + " ".join(optional_flags)) if optional_flags else ""
+    optional_flags += " --require_timings"
   return (
       f"if {POD0_CONDITION}; then "
-      f"{stage_cmd} && "
-      f"python3 {shlex.quote(remote_path)} summarize_stages "
+      f"python3 {REMOTE_UTIL_PATH} summarize_stages "
       f"--dyn_log={shlex.quote(dyn_log)} "
       f"--out={stage_timings_gcs} "
       f"--weight_dtype={shlex.quote(weight_dtype)} "
       f"--to_maxtext_save_dtype={shlex.quote(to_maxtext_save_dtype)} "
       f"--dyn_log_gcs={dyn_log_gcs}"
-      f"{opt_str}; "
+      f"{optional_flags}; "
       "fi"
   )
 
 
-def build_compare_cmds(
+def build_compare_cmd(
     *,
     to_maxtext_ckpt: str,
     ref_step0_ckpt: str,
@@ -325,48 +301,33 @@ def build_compare_cmds(
     report_gcs: str,
     atol: float,
     maxtext_args: str,
-    weight_dtype: str = "",
-    to_maxtext_save_dtype: str = "",
-    stage_timings_gcs: str = "",
-    dyn_log_gcs: str = "",
-    ref_log_gcs: str = "",
-    cmp_log_gcs: str = "",
-    remote_path: str = REMOTE_UTIL_PATH,
-) -> tuple[str, ...]:
-  """Builds shell commands to compare checkpoints (util pre-staged)."""
-  extra_cli = []
-  if weight_dtype:
-    extra_cli.append(f"--weight_dtype={shlex.quote(weight_dtype)}")
-  if to_maxtext_save_dtype:
-    extra_cli.append(
-        f"--to_maxtext_save_dtype={shlex.quote(to_maxtext_save_dtype)}"
-    )
-  if stage_timings_gcs:
-    extra_cli.append(f"--stage_timings={stage_timings_gcs}")
-  if dyn_log_gcs:
-    extra_cli.append(f"--dyn_log_gcs={dyn_log_gcs}")
-  if ref_log_gcs:
-    extra_cli.append(f"--ref_log_gcs={ref_log_gcs}")
-  if cmp_log_gcs:
-    extra_cli.append(f"--cmp_log_gcs={cmp_log_gcs}")
-  extra_cli_str = (" ".join(extra_cli) + " ") if extra_cli else ""
+    weight_dtype: str,
+    to_maxtext_save_dtype: str,
+    stage_timings_gcs: str,
+    dyn_log_gcs: str,
+    ref_log_gcs: str,
+    cmp_log_gcs: str,
+) -> str:
+  """Builds the shell command that compares the checkpoints."""
   return (
-      require_remote_util_cmd(remote_path),
-      (
-          f"python3 {shlex.quote(remote_path)} compare "
-          f"--to_maxtext_ckpt={to_maxtext_ckpt} "
-          f"--ref_step0_ckpt={ref_step0_ckpt} "
-          f"--dyn_step0_ckpt={dyn_step0_ckpt} "
-          f"--ref_trained_ckpt={ref_trained_ckpt} "
-          f"--dyn_trained_ckpt={dyn_trained_ckpt} "
-          f"--trained_step={trained_step} "
-          f"--ref_metrics={ref_metrics} "
-          f"--dyn_metrics={dyn_metrics} "
-          f"--report={report_gcs} "
-          f"--atol={atol} "
-          f"{extra_cli_str}"
-          f"{maxtext_args}"
-      ),
+      f"python3 {REMOTE_UTIL_PATH} compare "
+      f"--to_maxtext_ckpt={to_maxtext_ckpt} "
+      f"--ref_step0_ckpt={ref_step0_ckpt} "
+      f"--dyn_step0_ckpt={dyn_step0_ckpt} "
+      f"--ref_trained_ckpt={ref_trained_ckpt} "
+      f"--dyn_trained_ckpt={dyn_trained_ckpt} "
+      f"--trained_step={trained_step} "
+      f"--ref_metrics={ref_metrics} "
+      f"--dyn_metrics={dyn_metrics} "
+      f"--report={report_gcs} "
+      f"--atol={atol} "
+      f"--weight_dtype={shlex.quote(weight_dtype)} "
+      f"--to_maxtext_save_dtype={shlex.quote(to_maxtext_save_dtype)} "
+      f"--stage_timings={stage_timings_gcs} "
+      f"--dyn_log_gcs={dyn_log_gcs} "
+      f"--ref_log_gcs={ref_log_gcs} "
+      f"--cmp_log_gcs={cmp_log_gcs} "
+      f"{maxtext_args}"
   )
 
 
@@ -426,7 +387,7 @@ def cache_one_file(
     t0 = time.time()
     try:
       with fs.open(fpath, "rb") as remote_f:
-        blob.chunk_size = 32 * 1024 * 1024  # 32 MiB
+        blob.chunk_size = 32 * 1024 * 1024
         blob.upload_from_file(remote_f, client=client, timeout=600)
       print(
           f"[Prestage] Uploaded {fname} in {time.time() - t0:.1f}s",
@@ -452,7 +413,7 @@ def _write_prestage_timing(
   """Writes prestage timing metadata to `timing_out` when requested."""
   if timing_out:
     try:
-      _write_text(timing_out, json.dumps(payload, indent=2, sort_keys=True))
+      _write_json(timing_out, payload)
     except OSError as exc:
       print(
           f"[Prestage] Warning: failed to write timing file {timing_out}: "
@@ -469,8 +430,18 @@ def run_prestage(args: argparse.Namespace) -> dict[str, Any]:
         "google-cloud-storage and huggingface_hub are required for prestage."
     )
   prestage_start = time.time()
-  force_download = bool(getattr(args, "force_download", False))
-  timing_out = getattr(args, "timing_out", None)
+  force_download = bool(args.force_download)
+
+  def write_timing(elapsed: float, **fields: Any) -> dict[str, Any]:
+    return _write_prestage_timing(
+        args.timing_out,
+        {
+            "hf_repo": args.hf_repo,
+            "gcs_cache_dir": args.gcs_cache_dir,
+            "hf_to_gcs_seconds": elapsed,
+            **fields,
+        },
+    )
 
   bucket_name, cache_prefix = parse_gcs_uri(args.gcs_cache_dir)
   parent_prefix = os.path.dirname(cache_prefix)
@@ -483,7 +454,7 @@ def run_prestage(args: argparse.Namespace) -> dict[str, Any]:
   complete_blob = bucket.blob(complete_blob_name)
   lock_blob = bucket.blob(lock_blob_name)
 
-  if bool(getattr(args, "verify_only", False)):
+  if bool(args.verify_only):
     # A TPU job only checks the cache: no download, no lock, no marker change.
     cached = (
         list_valid_safetensors(client, bucket_name, cache_prefix)
@@ -525,36 +496,23 @@ def run_prestage(args: argparse.Namespace) -> dict[str, Any]:
             f"{args.gcs_cache_dir}",
             flush=True,
         )
-        return _write_prestage_timing(
-            timing_out,
-            {
-                "hf_repo": args.hf_repo,
-                "gcs_cache_dir": args.gcs_cache_dir,
-                "cache_hit": True,
-                "force_download": False,
-                "num_total_shards": len(cached),
-                "num_downloaded_files": 0,
-                "hf_to_gcs_seconds": elapsed,
-            },
+        return write_timing(
+            elapsed,
+            cache_hit=True,
+            force_download=False,
+            num_total_shards=len(cached),
+            num_downloaded_files=0,
         )
       try:
         complete_blob.delete(client=client)
       except gcs_exceptions.NotFound:
         pass
 
-    if time.time() - wait_start > args.wait_timeout_sec:
+    if time.time() - wait_start > _PRESTAGE_WAIT_TIMEOUT_SEC:
       elapsed = round(time.time() - prestage_start, 3)
       err_msg = f"Timed out waiting for shared GCS cache {args.gcs_cache_dir}"
-      _write_prestage_timing(
-          timing_out,
-          {
-              "hf_repo": args.hf_repo,
-              "gcs_cache_dir": args.gcs_cache_dir,
-              "cache_hit": False,
-              "force_download": force_download,
-              "hf_to_gcs_seconds": elapsed,
-              "error": err_msg,
-          },
+      write_timing(
+          elapsed, cache_hit=False, force_download=force_download, error=err_msg
       )
       raise TimeoutError(err_msg)
 
@@ -571,7 +529,7 @@ def run_prestage(args: argparse.Namespace) -> dict[str, Any]:
             datetime.datetime.now(datetime.timezone.utc)
             - existing_lock.time_created
         ).total_seconds()
-        if age > args.lock_stale_sec:
+        if age > _PRESTAGE_LOCK_STALE_SEC:
           print(
               f"[Prestage] Removing stale lock ({age:.0f}s old)...",
               flush=True,
@@ -614,7 +572,7 @@ def run_prestage(args: argparse.Namespace) -> dict[str, Any]:
 
     if missing:
       with concurrent.futures.ThreadPoolExecutor(
-          max_workers=args.max_workers
+          max_workers=_PRESTAGE_MAX_WORKERS
       ) as executor:
         futures = [
             executor.submit(
@@ -663,30 +621,17 @@ def run_prestage(args: argparse.Namespace) -> dict[str, Any]:
         f"downloaded={len(missing)}, elapsed={elapsed:.2f}s)",
         flush=True,
     )
-    return _write_prestage_timing(
-        timing_out,
-        {
-            "hf_repo": args.hf_repo,
-            "gcs_cache_dir": args.gcs_cache_dir,
-            "cache_hit": cache_hit,
-            "force_download": force_download,
-            "num_total_shards": len(files),
-            "num_downloaded_files": len(missing),
-            "hf_to_gcs_seconds": elapsed,
-        },
+    return write_timing(
+        elapsed,
+        cache_hit=cache_hit,
+        force_download=force_download,
+        num_total_shards=len(files),
+        num_downloaded_files=len(missing),
     )
   except Exception as exc:
     elapsed = round(time.time() - prestage_start, 3)
-    _write_prestage_timing(
-        timing_out,
-        {
-            "hf_repo": args.hf_repo,
-            "gcs_cache_dir": args.gcs_cache_dir,
-            "cache_hit": False,
-            "force_download": force_download,
-            "hf_to_gcs_seconds": elapsed,
-            "error": str(exc),
-        },
+    write_timing(
+        elapsed, cache_hit=False, force_download=force_download, error=str(exc)
     )
     raise
   finally:
@@ -715,11 +660,6 @@ _RE_LOAD_DYN_TOTAL = re.compile(
 )
 _RE_TO_MT_HF_DOWNLOAD = re.compile(
     r"\[to_maxtext\] HF snapshot_download completed in ([0-9.]+)s"
-)
-# Printed when `to_maxtext` gets its input from a GCS copy instead of a Hugging
-# Face download, so both loaders start from the same files.
-_RE_TO_MT_GCS_COPY = re.compile(
-    r"\[to_maxtext\] GCS copy to local completed in ([0-9.]+)s"
 )
 _RE_TO_MT_TRANSFORM_MIN = re.compile(r"Elapse for transform:\s*([0-9.]+)\s*min")
 _RE_TO_MT_OVERALL_MIN = re.compile(r"Overall Elapse:\s*([0-9.]+)\s*min")
@@ -806,8 +746,6 @@ def parse_safetensors_dynamic_log(
 def parse_to_maxtext_log(log_text: str) -> dict[str, Any]:
   """Extracts `to_maxtext` stage timings from Pod-0 logs."""
   hf_download_s = _match_last_float(_RE_TO_MT_HF_DOWNLOAD, log_text)
-  gcs_to_local_s = _match_last_float(_RE_TO_MT_GCS_COPY, log_text)
-  step1_s = hf_download_s if hf_download_s is not None else gcs_to_local_s
   transform_min = _match_last_float(_RE_TO_MT_TRANSFORM_MIN, log_text)
   overall_min = _match_last_float(_RE_TO_MT_OVERALL_MIN, log_text)
 
@@ -822,14 +760,13 @@ def parse_to_maxtext_log(log_text: str) -> dict[str, Any]:
   )
   return {
       "hf_download_seconds": hf_download_s,
-      "gcs_to_local_seconds": gcs_to_local_s,
       "offline_convert_transform_seconds": transform_s,
       "offline_convert_save_orbax_seconds": save_orbax_s,
       "offline_convert_total_seconds": overall_s,
       "orbax_restore_seconds": None,
       "total_no_step1_seconds": overall_s,
       "total_e2e_seconds": (
-          round((step1_s or 0.0) + overall_s, 3)
+          round((hf_download_s or 0.0) + overall_s, 3)
           if overall_s is not None
           else None
       ),
@@ -841,9 +778,9 @@ def _safe_read_json(path_str: str) -> dict[str, Any] | None:
   if not path_str:
     return None
   try:
-    if not _path_exists(path_str):
+    if not _path(path_str).exists():
       return None
-    data = json.loads(_read_text(path_str))
+    data = json.loads(_path(path_str).read_text(encoding="utf-8"))
     return data if isinstance(data, dict) else None
   except (OSError, ValueError, TypeError) as exc:
     _log(f"[StageSummary] Warning: failed to read JSON from {path_str}: {exc}")
@@ -855,9 +792,9 @@ def _safe_read_text(path_str: str) -> str:
   if not path_str:
     return ""
   try:
-    if not _path_exists(path_str):
+    if not _path(path_str).exists():
       return ""
-    return _read_text(path_str)
+    return _path(path_str).read_text(encoding="utf-8")
   except OSError as exc:
     _log(f"[StageSummary] Warning: failed to read text from {path_str}: {exc}")
     return ""
@@ -899,19 +836,6 @@ def read_hf_dtypes(gcs_cache_dir: str, max_workers: int = 8) -> dict[str, int]:
   return dict(sorted(counts.items()))
 
 
-def build_dtype_record(
-    hf_checkpoint: dict[str, int] | None,
-    weight_dtype: str | None,
-    to_maxtext_save_dtype: str | None,
-) -> dict[str, Any]:
-  """Builds the `dtype` block written to stage timings and the report."""
-  return {
-      "hf_checkpoint": hf_checkpoint,
-      "weight_dtype": weight_dtype,
-      "to_maxtext_save_dtype": to_maxtext_save_dtype,
-  }
-
-
 def format_dtype_line(record: dict[str, Any]) -> str:
   """Formats `[dtype] hf=BF16 weight=bfloat16 save=bfloat16` for the log."""
   hf_counts = record.get("hf_checkpoint")
@@ -935,41 +859,34 @@ def build_log_urls(log_links: dict[str, str]) -> dict[str, str]:
 
 def run_summarize_stages(args: argparse.Namespace) -> dict[str, Any]:
   """Parses `safetensors_dynamic` and optional `to_maxtext` stage timings."""
-  prestage_info = _safe_read_json(getattr(args, "prestage_timing", ""))
+  prestage_info = _safe_read_json(args.prestage_timing)
   dyn_log_text = _safe_read_text(args.dyn_log)
   dyn_stages = parse_safetensors_dynamic_log(dyn_log_text, prestage_info)
 
-  to_mt_stages = None
-  ref_log_text = _safe_read_text(getattr(args, "ref_log", ""))
-  if ref_log_text:
-    to_mt_stages = parse_to_maxtext_log(ref_log_text)
-
   log_links: dict[str, str] = {}
-  if getattr(args, "dyn_log_gcs", None):
+  if args.dyn_log_gcs:
     log_links["safetensors_dynamic_log"] = args.dyn_log_gcs
-  if getattr(args, "ref_log_gcs", None):
-    log_links["to_maxtext_log"] = args.ref_log_gcs
 
-  weight_dtype = getattr(args, "weight_dtype", "") or None
-  to_maxtext_save_dtype = (
-      getattr(args, "to_maxtext_save_dtype", "") or weight_dtype
-  )
+  weight_dtype = args.weight_dtype or None
+  to_maxtext_save_dtype = args.to_maxtext_save_dtype or weight_dtype
 
   # The HF checkpoint dtype never changes for a run, so reuse it when this
   # summary is rewritten (the EXIT trap runs this step again).
   previous = _safe_read_json(args.out) or {}
   hf_checkpoint = (previous.get("dtype") or {}).get("hf_checkpoint")
   dtype_error: str | None = None
-  gcs_cache_dir = getattr(args, "gcs_cache_dir", "")
+  gcs_cache_dir = args.gcs_cache_dir
   if not hf_checkpoint and gcs_cache_dir:
     try:
       hf_checkpoint = read_hf_dtypes(gcs_cache_dir)
     except Exception as exc:  # pylint: disable=broad-exception-caught
       dtype_error = f"{type(exc).__name__}: {exc}"
       _log(f"[dtype] Warning: could not read HF checkpoint dtypes: {exc}")
-  dtype_record = build_dtype_record(
-      hf_checkpoint, weight_dtype, to_maxtext_save_dtype
-  )
+  dtype_record = {
+      "hf_checkpoint": hf_checkpoint,
+      "weight_dtype": weight_dtype,
+      "to_maxtext_save_dtype": to_maxtext_save_dtype,
+  }
   if dtype_error is not None:
     dtype_record["hf_checkpoint_error"] = dtype_error
 
@@ -978,20 +895,17 @@ def run_summarize_stages(args: argparse.Namespace) -> dict[str, Any]:
       "to_maxtext_save_dtype": to_maxtext_save_dtype,
       "dtype": dtype_record,
       "safetensors_dynamic": dyn_stages,
-      "to_maxtext": to_mt_stages,
+      "to_maxtext": None,  # Filled in by `compare`.
       "log_links": log_links,
       "log_urls": build_log_urls(log_links),
   }
-  _write_text(args.out, json.dumps(summary, indent=2, sort_keys=True))
+  _write_json(args.out, summary)
   _log(format_dtype_line(dtype_record))
   _log(
       "[StageSummary] safetensors_dynamic="
       f"{json.dumps(dyn_stages, sort_keys=True)}"
   )
-  if (
-      getattr(args, "require_timings", False)
-      and dyn_stages["total_dynamic_load_seconds"] is None
-  ):
+  if args.require_timings and dyn_stages["total_dynamic_load_seconds"] is None:
     raise RuntimeError(
         f"No safetensors_dynamic timings found in {args.dyn_log}: the log is "
         "missing or the MaxText log format has changed."
@@ -1000,7 +914,7 @@ def run_summarize_stages(args: argparse.Namespace) -> dict[str, Any]:
 
 
 # ==============================================================================
-# Subcommand 2: `compare` (Checkpoint & Metrics Comparison on TPU)
+# Subcommand 3: `compare` (Checkpoint & Metrics Comparison on TPU)
 # ==============================================================================
 
 
@@ -1012,47 +926,20 @@ def _log(message: str) -> None:
     print(message, flush=True)
 
 
-def _path_exists(path_str: str) -> bool:
-  """Checks whether a local or GCS path exists."""
+def _path(path_str: str) -> Any:
+  """Returns a path object for a local or GCS path (GCS needs `etils`)."""
   if epath is not None:
-    return epath.Path(path_str).exists()
-  if path_str.startswith("gs://") and storage is not None:
-    bucket_name, blob_name = parse_gcs_uri(path_str)
-    return bool(storage.Client().bucket(bucket_name).blob(blob_name).exists())
-  return pathlib.Path(path_str).exists()
+    return epath.Path(path_str)
+  if path_str.startswith("gs://"):
+    raise RuntimeError(f"etils is required to access {path_str}")
+  return pathlib.Path(path_str)
 
 
-def _read_text(path_str: str) -> str:
-  """Reads UTF-8 text from a local or GCS path."""
-  if epath is not None:
-    return epath.Path(path_str).read_text()
-  if path_str.startswith("gs://") and storage is not None:
-    bucket_name, blob_name = parse_gcs_uri(path_str)
-    return (
-        storage.Client()
-        .bucket(bucket_name)
-        .blob(blob_name)
-        .download_as_text(encoding="utf-8")
-    )
-  return pathlib.Path(path_str).read_text(encoding="utf-8")
-
-
-def _write_text(path_str: str, content: str) -> None:
-  """Writes UTF-8 text to a local or GCS path."""
-  if epath is not None:
-    epath.Path(path_str).write_text(content)
-  elif path_str.startswith("gs://") and storage is not None:
-    bucket_name, blob_name = parse_gcs_uri(path_str)
-    content_type = (
-        "application/json"
-        if path_str.endswith(".json")
-        else "text/plain; charset=utf-8"
-    )
-    storage.Client().bucket(bucket_name).blob(blob_name).upload_from_string(
-        content, content_type=content_type
-    )
-  else:
-    pathlib.Path(path_str).write_text(content, encoding="utf-8")
+def _write_json(path_str: str, data: dict[str, Any]) -> None:
+  """Writes `data` as sorted, indented JSON to a local or GCS path."""
+  _path(path_str).write_text(
+      json.dumps(data, indent=2, sort_keys=True), encoding="utf-8"
+  )
 
 
 def _abstract_train_state(config: Any, mesh: Any) -> Any:
@@ -1109,12 +996,6 @@ def _get_leaf_stats_fn() -> Callable[[Any, Any], tuple[Any, Any]]:
     return jnp.max(jnp.abs(a32 - b32)), equal
 
   return jax.jit(_leaf_stats)
-
-
-def clear_caches() -> None:
-  """Clears internal LRU caches (used by unit tests)."""
-  _get_leaf_stats_fn.cache_clear()
-  _encoded_module_source.cache_clear()
 
 
 def compare_checkpoint_pair(
@@ -1340,11 +1221,9 @@ def run_compare(
       args.ref_metrics, args.dyn_metrics, args.atol
   )
 
-  stage_timings: dict[str, Any] = (
-      _safe_read_json(getattr(args, "stage_timings", "")) or {}
-  )
+  stage_timings: dict[str, Any] = _safe_read_json(args.stage_timings) or {}
   if not stage_timings.get("to_maxtext"):
-    ref_log_text = _safe_read_text(getattr(args, "ref_log_gcs", ""))
+    ref_log_text = _safe_read_text(args.ref_log_gcs)
     if ref_log_text:
       stage_timings["to_maxtext"] = parse_to_maxtext_log(ref_log_text)
   if isinstance(stage_timings.get("to_maxtext"), dict):
@@ -1359,10 +1238,9 @@ def run_compare(
     if conv_s is not None or rest_s is not None:
       no_s1 = round((conv_s or 0.0) + (rest_s or 0.0), 3)
       to_mt["total_no_step1_seconds"] = no_s1
-      step1_s = to_mt.get("hf_download_seconds")
-      if step1_s is None:
-        step1_s = to_mt.get("gcs_to_local_seconds")
-      to_mt["total_e2e_seconds"] = round((step1_s or 0.0) + no_s1, 3)
+      to_mt["total_e2e_seconds"] = round(
+          (to_mt.get("hf_download_seconds") or 0.0) + no_s1, 3
+      )
     dyn_st = stage_timings.get("safetensors_dynamic") or {}
     dyn_no_s1 = dyn_st.get("total_no_step1_seconds") or dyn_st.get(
         "total_dynamic_load_seconds"
@@ -1386,11 +1264,11 @@ def run_compare(
       )
 
   log_links: dict[str, str] = {}
-  if getattr(args, "dyn_log_gcs", None):
+  if args.dyn_log_gcs:
     log_links["safetensors_dynamic_log"] = args.dyn_log_gcs
-  if getattr(args, "ref_log_gcs", None):
+  if args.ref_log_gcs:
     log_links["to_maxtext_log"] = args.ref_log_gcs
-  if getattr(args, "cmp_log_gcs", None):
+  if args.cmp_log_gcs:
     log_links["compare_log"] = args.cmp_log_gcs
   log_urls = build_log_urls(log_links)
   if stage_timings and log_links:
@@ -1398,10 +1276,8 @@ def run_compare(
     stage_timings["log_urls"] = log_urls
 
   cfg_weight_dtype = str(getattr(config, "weight_dtype", ""))
-  weight_dtype = getattr(args, "weight_dtype", "") or cfg_weight_dtype or None
-  to_maxtext_save_dtype = (
-      getattr(args, "to_maxtext_save_dtype", "") or weight_dtype
-  )
+  weight_dtype = args.weight_dtype or cfg_weight_dtype or None
+  to_maxtext_save_dtype = args.to_maxtext_save_dtype or weight_dtype
 
   overall_pass = (
       in_memory_summary["result"] == "PASS"
@@ -1413,11 +1289,13 @@ def run_compare(
       "model_name": config.model_name,
       "weight_dtype": weight_dtype,
       "to_maxtext_save_dtype": to_maxtext_save_dtype,
-      "dtype": build_dtype_record(
-          (stage_timings.get("dtype") or {}).get("hf_checkpoint"),
-          weight_dtype,
-          to_maxtext_save_dtype,
-      ),
+      "dtype": {
+          "hf_checkpoint": (stage_timings.get("dtype") or {}).get(
+              "hf_checkpoint"
+          ),
+          "weight_dtype": weight_dtype,
+          "to_maxtext_save_dtype": to_maxtext_save_dtype,
+      },
       "overall_result": "PASS" if overall_pass else "FAIL",
       "stage_timings": stage_timings,
       "log_links": log_links,
@@ -1430,12 +1308,9 @@ def run_compare(
       "training_metrics_comparison": metrics_summary,
   }
   if jax.process_index() == 0:
-    if getattr(args, "stage_timings", None) and stage_timings:
-      _write_text(
-          args.stage_timings,
-          json.dumps(stage_timings, indent=2, sort_keys=True),
-      )
-    _write_text(args.report, json.dumps(report, indent=2, sort_keys=True))
+    if args.stage_timings and stage_timings:
+      _write_json(args.stage_timings, stage_timings)
+    _write_json(args.report, report)
   _log("OVERALL_COMPARE_RESULT: " + report["overall_result"])
   if not overall_pass:
     sys.exit(1)
@@ -1487,9 +1362,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   )
   prestage_parser.add_argument("--hf_repo", required=True)
   prestage_parser.add_argument("--gcs_cache_dir", required=True)
-  prestage_parser.add_argument("--max_workers", type=int, default=8)
-  prestage_parser.add_argument("--lock_stale_sec", type=int, default=2700)
-  prestage_parser.add_argument("--wait_timeout_sec", type=int, default=3600)
   prestage_parser.add_argument("--force_download", action="store_true")
   prestage_parser.add_argument("--verify_only", action="store_true")
   prestage_parser.add_argument("--timing_out", default=None)
@@ -1500,13 +1372,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
   )
   summary_parser.add_argument("--dyn_log", required=True)
   summary_parser.add_argument("--prestage_timing", default="")
-  summary_parser.add_argument("--ref_log", default="")
   summary_parser.add_argument("--out", required=True)
   summary_parser.add_argument("--gcs_cache_dir", default="")
   summary_parser.add_argument("--weight_dtype", default="")
   summary_parser.add_argument("--to_maxtext_save_dtype", default="")
   summary_parser.add_argument("--dyn_log_gcs", default="")
-  summary_parser.add_argument("--ref_log_gcs", default="")
   summary_parser.add_argument("--require_timings", action="store_true")
 
   compare_parser = subparsers.add_parser(
