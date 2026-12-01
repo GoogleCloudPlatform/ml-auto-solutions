@@ -149,7 +149,8 @@ def run_maxtext_tests(task_dag: models.DAG):
           1,
       ),
       "train-synthetic-data-2node": (
-          f"{train_base} run_name=runner-{timestamp}-10 dataset_type=synthetic",
+          f"{train_base} run_name=runner-{timestamp}-10 dataset_type=synthetic"
+          " hardware=gpu",
           2,
       ),
       "train-flash": (
