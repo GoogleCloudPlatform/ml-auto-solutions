@@ -148,6 +148,10 @@ def run_maxtext_tests(task_dag: models.DAG):
           f"{train_base} run_name=runner-{timestamp}-1 dataset_type=synthetic",
           1,
       ),
+      "train-synthetic-data-2node": (
+          f"{train_base} run_name=runner-{timestamp}-10 dataset_type=synthetic",
+          2,
+      ),
       "train-flash": (
           f"{train_base} run_name=runner-{timestamp}-2"
           " attention=cudnn_flash_te",
