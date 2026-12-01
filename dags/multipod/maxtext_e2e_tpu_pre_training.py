@@ -109,11 +109,15 @@ with models.DAG(
       "gemma4-26b": {
           "core_count": 32,
           "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_64_CLUSTER,
+          # Starts from the pretrained checkpoint, which Stage 1 converts in
+          # the gemma4-26b-pt group, under <run name>-pt.
+          "checkpoint_suffix": "-pt",
           "training": {
               "command": "bash tests/end_to_end/tpu/gemma4/26b/test_gemma4.sh",
               "maxtext_ckpt_path": "gs://runner-maxtext-logs/gemma4-26b/train/{run_name}/checkpoints/1/items",
           },
-          "to_huggingface": "bash tests/end_to_end/cpu/gemma4/26b/test_gemma4_to_hf.sh",
+          # Bundles the tokenizer of the pretrained checkpoint.
+          "to_huggingface": "HF_GOLDEN_MODEL=google/gemma-4-26b-a4b bash tests/end_to_end/cpu/gemma4/26b/test_gemma4_to_hf.sh",
           # use_multimodal=false, scan_layers=true: pre-training saves a
           # scanned checkpoint.
           "to_hf_flags": "false true",
@@ -168,9 +172,13 @@ with models.DAG(
           "{{ params.run_name if params.run_name else 'pre-' ~ ts_nodash }}"
       )
       goodput_job_name = f"{model}-pre-{run_name}"
+      # Stage 1 converts the checkpoint in group <model><suffix>, under run
+      # name <run name><suffix>, which also names the training run.
+      checkpoint_suffix = test_config.get("checkpoint_suffix", "")
+      checkpoint_run_name = run_name + checkpoint_suffix
 
       model_path = test_config["training"]["maxtext_ckpt_path"].format(
-          run_name=run_name
+          run_name=checkpoint_run_name
       )
       base_output_dir = model_path.split("/checkpoints/", maxsplit=1)[0]
       cleanup_cmd = (
@@ -186,7 +194,7 @@ with models.DAG(
           "export M_ENABLE_CHECKPOINT_CLOUD_LOGGER=true",
           f"export M_GOODPUT_JOB_NAME={goodput_job_name}",
           cleanup_cmd,
-          f"{training_script} {run_name}",
+          f"{training_script} {checkpoint_run_name}",
       )
       base_tpu_cluster = GkeClusters.TPU_V6E_BODABORG_NAP_CLUSTER
       training_core_count = test_config.get(
@@ -230,7 +238,7 @@ with models.DAG(
 
       convert_to_huggingface_cmd = (
           'export HF_HOME="/mnt/shm/hf_cache"',
-          f"{to_hf_script} {run_name} {model_path} {to_hf_flags}",
+          f"{to_hf_script} {checkpoint_run_name} {model_path} {to_hf_flags}",
       )
       convert_to_huggingface_task = (
           gke_config.get_maxtext_cpu_end_to_end_gke_config(
@@ -250,7 +258,7 @@ with models.DAG(
       wait_for_conversion = ExternalTaskSensorWithBypass(
           task_id="wait_for_conversion",
           external_dag_id="maxtext_e2e_checkpoint_conversion",
-          external_task_group_id=model,
+          external_task_group_id=model + checkpoint_suffix,
           mode="reschedule",
           poke_interval=60,
           timeout=10800,
