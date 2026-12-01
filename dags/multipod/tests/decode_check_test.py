@@ -558,6 +558,8 @@ class DagTest(unittest.TestCase):
           ]
           self.assertTrue(workload_id_task.startswith(f"{group_id}."))
           self.assertNotIn("to-hf", workload_id_task)
+          # A problem fails the task, so the image doesn't get `latest`.
+          self.assertIs(check.op_kwargs.get("blocking"), True)
 
 
 if __name__ == "__main__":

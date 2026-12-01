@@ -238,6 +238,7 @@ with models.DAG(
           cluster_name=training_cluster.name,
           namespace=training_cluster.namespace,
           test_name=f"{model} pre-training",
+          blocking=True,
       )
 
       to_hf_flags = test_config.get("to_hf_flags", "")
