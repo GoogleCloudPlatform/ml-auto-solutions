@@ -1129,7 +1129,6 @@ def get_scheduled_time(hardware: str, model: str, framework: str):
       "a3ultra": {
           "mixtral-8x7b": {
               "nemo": "30 2 * * 5",
-              "maxtext": "0 2 * * 5",  # 6 PM PST on Thursday
           },
           "llama3-1-70b": {
               "nemo": "0 4 * * 5",
