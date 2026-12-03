@@ -108,7 +108,7 @@ with models.DAG(
           machine_type="ct5p-hightpu-4t",
           accelerator="v5p-128",
           slices=[2],
-          model_name="llama2-7b",
+          model_name="llama3.1-8b",
           short_id="max-emc-resume-gcs",
           steps=first_training_step,
           local_checkpoint_period=20,

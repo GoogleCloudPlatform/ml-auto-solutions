@@ -79,7 +79,7 @@ with models.DAG(
           machine_type="ct5p-hightpu-4t",
           accelerator="v5p-128",
           slices=[2],
-          model_name="llama2-7b",
+          model_name="llama3.1-8b",
           short_id="max-res-loc",
           multi_tier_checkpointing_backup_interval_minutes=30,
           steps=300,
