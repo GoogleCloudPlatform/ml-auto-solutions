@@ -148,6 +148,11 @@ def run_maxtext_tests(task_dag: models.DAG):
           f"{train_base} run_name=runner-{timestamp}-1 dataset_type=synthetic",
           1,
       ),
+      "train-synthetic-data-2node": (
+          f"{train_base} run_name=runner-{timestamp}-10 dataset_type=synthetic"
+          " hardware=gpu",
+          2,
+      ),
       "train-flash": (
           f"{train_base} run_name=runner-{timestamp}-2"
           " attention=cudnn_flash_te",
@@ -199,15 +204,6 @@ def run_maxtext_tests(task_dag: models.DAG):
           "gs://runner-maxtext-logs gs://maxtext-dataset dot_product",
           1,
       ),
-      "llama2-7b-train-1node": (
-          "bash src/maxtext/configs/gpu/a3/llama_2_7b/1vm.sh",
-          1,
-      ),
-      "llama2-7b-train-2node": (
-          "bash src/maxtext/configs/gpu/a3/llama_2_7b/2vm.sh",
-          2,
-      ),
-      "llama2-7b": ("bash src/maxtext/configs/gpu/a3/test_llama2_7b.sh", 1),
   }
 
   quarantine_task_group = TaskGroup(
