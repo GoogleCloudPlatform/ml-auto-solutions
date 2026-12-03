@@ -126,6 +126,9 @@ with models.DAG(
               "maxtext_ckpt_path": "gs://runner-maxtext-logs/llama3.1-70b/train/{run_name}/checkpoints/1/items",
           },
           "to_huggingface": "bash tests/end_to_end/cpu/llama3.1/70b/test_llama3.1_70b_to_hf.sh",
+          # use_multimodal=false, scan_layers=true: pre-training saves a
+          # scanned checkpoint.
+          "to_hf_flags": "false true",
       },
       "qwen3-30b": {
           "core_count": 32,
