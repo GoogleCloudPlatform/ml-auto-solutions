@@ -1327,6 +1327,27 @@ class SafetensorsUtilTest(unittest.TestCase):
     )
     with self.assertRaises(ValueError):
       safetensors_dag.resolve_comparison_enabled(params={})
+    # Without `run_mode` (scheduled runs) the run date decides: `compare` on
+    # Saturday only. The Jinja flags of `safetensors-dyn` follow the same rule.
+    spec = safetensors_dag.TEST_SPECS[0]
+    for day in range(1, 8):
+      # 2026-11-30 is a Monday.
+      run_date = datetime.datetime(2026, 11, 30) + datetime.timedelta(day - 1)
+      enabled = safetensors_dag.resolve_comparison_enabled(
+          params={"run_mode": None}, run_date=run_date
+      )
+      self.assertEqual(enabled, run_date.isoweekday() == 6)
+      flags = jinja2.Template(spec.dyn_ckpt_save_flags_template()).render(
+          params={"run_mode": None}, data_interval_end=run_date
+      )
+      self.assertEqual("save_checkpoint_on_start=true" in flags, enabled)
+    # An explicit `run_mode` wins over the run date
+    self.assertFalse(
+        safetensors_dag.resolve_comparison_enabled(
+            params={"run_mode": "e2e_only"},
+            run_date=datetime.datetime(2026, 12, 5),
+        )
+    )
     with self.assertRaises(ValueError):
       safetensors_dag.resolve_comparison_enabled(
           params={"run_mode": "invalid_mode"}

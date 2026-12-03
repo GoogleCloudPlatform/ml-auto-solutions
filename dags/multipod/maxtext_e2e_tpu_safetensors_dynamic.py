@@ -15,7 +15,9 @@
 """MaxText E2E TPU safetensors_dynamic vs. to_maxtext Checkpoint Comparison DAG.
 
 Supports two execution modes (`run_mode`) across configurable models and
-one- and two-slice TPU v6e topologies (`v6e-8`, `v6e-64`):
+one- and two-slice TPU v6e topologies (`v6e-8`, `v6e-64`). In prod the DAG
+runs once a day: `compare` on Saturday and `e2e_only` on the other days. A
+manual run can set `run_mode` itself.
 1. `e2e_only` mode:
    - Standalone `safetensors_dynamic` loading (`source_checkpoint_layout=
      safetensors_dynamic`) with 2 pre-training steps on C4 (`to-mt` and
@@ -44,7 +46,7 @@ from airflow.models.baseoperator import chain
 from airflow.models.param import Param
 from airflow.operators.python import get_current_context
 from airflow.utils.task_group import TaskGroup
-from dags import gcs_bucket
+from dags import composer_env, gcs_bucket
 from dags.common import test_owner
 from dags.common.vm_resource import DockerImage, GkeClusters
 from dags.multipod.configs import gke_config
@@ -81,13 +83,26 @@ RUN_MODE_E2E_ONLY = "e2e_only"
 RUN_MODE_COMPARE = "compare"
 VALID_RUN_MODES = (RUN_MODE_E2E_ONLY, RUN_MODE_COMPARE)
 
+SCHEDULED_TIME = "0 12 * * *" if composer_env.is_prod_env() else None
+# A run without `run_mode` (every scheduled run) is `compare` on this ISO
+# weekday (6 = Saturday) and `e2e_only` on the other days.
+COMPARE_ISO_WEEKDAY = 6
+RUN_MODE_TEMPLATE = (
+    f"(params.get('run_mode') or ('{RUN_MODE_COMPARE}' if "
+    f"data_interval_end.isoweekday() == {COMPARE_ISO_WEEKDAY} "
+    f"else '{RUN_MODE_E2E_ONLY}'))"
+)
+
 
 def resolve_comparison_enabled(
     params: dict[str, object] | None = None,
     conf: dict[str, object] | None = None,
+    run_date: datetime.datetime | None = None,
 ) -> bool:
   """Resolves whether `to-mt` + `cmp-ckpt` should run for this DAG run."""
   mode = (conf or {}).get("run_mode") or (params or {}).get("run_mode")
+  if not mode and run_date:
+    return run_date.isoweekday() == COMPARE_ISO_WEEKDAY
   if mode == RUN_MODE_COMPARE:
     return True
   if mode == RUN_MODE_E2E_ONLY:
@@ -102,7 +117,9 @@ def check_comparison_enabled() -> bool:
   dag_run = context.get("dag_run")
   conf = (dag_run.conf if dag_run else {}) or {}
   params = context.get("params") or {}
-  return resolve_comparison_enabled(params=params, conf=conf)
+  return resolve_comparison_enabled(
+      params=params, conf=conf, run_date=context.get("data_interval_end")
+  )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -153,7 +170,7 @@ class SafetensorsComparisonSpec:
     if not self.comparison_supported:
       return skip_flags
     return (
-        "{% if params.get('run_mode') == 'compare' %}"
+        f"{{% if {RUN_MODE_TEMPLATE} == '{RUN_MODE_COMPARE}' %}}"
         f"{save_flags}"
         "{% else %}"
         f"{skip_flags}"
@@ -641,7 +658,7 @@ TEST_SPECS: tuple[SafetensorsComparisonSpec, ...] = (
 
 with models.DAG(
     dag_id="maxtext_e2e_tpu_safetensors_dynamic",
-    schedule=None,
+    schedule=SCHEDULED_TIME,
     tags=[
         "multipod_team",
         "maxtext",
@@ -673,12 +690,14 @@ with models.DAG(
             ),
         ),
         "run_mode": Param(
-            type="string",
-            enum=list(VALID_RUN_MODES),
+            default=None,
+            type=["null", "string"],
+            enum=[None, *VALID_RUN_MODES],
             description=(
-                "Workflow mode (required): 'e2e_only' runs only standalone "
+                "Workflow mode: 'e2e_only' runs only standalone "
                 "safetensors-dyn; 'compare' runs to-mt + safetensors-dyn + "
-                "cmp-ckpt (weight/ckpt/loss comparison)."
+                "cmp-ckpt (weight/ckpt/loss comparison). Empty (scheduled "
+                "runs): 'compare' on Saturday, 'e2e_only' on other days."
             ),
         ),
         "force_hf_download": Param(
