@@ -145,6 +145,9 @@ with models.DAG(
           "to_huggingface": _e2e_script(
               "llama3.1/70b/test_llama3.1_70b_to_hf.sh"
           ),
+          # use_multimodal=false, scan_layers=true: pre-training saves a
+          # scanned checkpoint.
+          "to_hf_flags": "false true",
       },
       "qwen3-30b": {
           "core_count": 32,
