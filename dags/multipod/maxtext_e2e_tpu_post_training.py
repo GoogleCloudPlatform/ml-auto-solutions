@@ -24,6 +24,8 @@ Executes end-to-end MaxText post-training workflows
   dags/multipod/util/pathways_images.py.
 - Converts post-trained checkpoints back to Hugging Face format
   to verify weight fidelity.
+- With `smoke_only`, runs only the models of the smoke set
+  (dags/multipod/util/test_sets.py).
 """
 
 import datetime
@@ -41,6 +43,7 @@ from dags.common.vm_resource import GkeClusters
 from dags.multipod.configs import gke_config
 from dags.multipod.util import decode_check
 from dags.multipod.util import pathways_images
+from dags.multipod.util import test_sets
 from xlml.utils import gke
 
 # Environment variable -> Airflow Variable that holds its value. The value
@@ -98,6 +101,14 @@ with models.DAG(
             description=(
                 "Whether to wait for Stage 1 conversion DAG via sensor. Set"
                 " False when running standalone with pre-existing checkpoints."
+            ),
+        ),
+        "smoke_only": Param(
+            default=False,
+            type="boolean",
+            description=(
+                "Whether to run only the models of the smoke set"
+                " (dags/multipod/util/test_sets.py)."
             ),
         ),
     },
@@ -261,6 +272,12 @@ with models.DAG(
           timeout=10800,
           allowed_states=["success"],
           failed_states=["failed", "upstream_failed"],
+      )
+      # Before the sensor: Stage 1 doesn't convert the models that a smoke-only
+      # run skips.
+      chain(
+          test_sets.in_test_set(suite="tpu_post_training", model=model),
+          wait_for_conversion,
       )
 
       for mode, mode_test_config in test_config["post_training"].items():

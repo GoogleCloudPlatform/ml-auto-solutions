@@ -21,6 +21,8 @@ Executes end-to-end MaxText pre-training test workloads on Cloud TPU:
   model architecture.
 - Converts trained checkpoints back to Hugging Face format
   to verify weight fidelity.
+- With `smoke_only`, runs only the models of the smoke set
+  (dags/multipod/util/test_sets.py).
 """
 import datetime
 
@@ -36,6 +38,7 @@ from dags.common.goodput_utils import check_workload_goodput
 from dags.common.vm_resource import GkeClusters
 from dags.multipod.configs import gke_config
 from dags.multipod.util import decode_check
+from dags.multipod.util import test_sets
 
 # Environment variable -> Airflow Variable that holds its value. The value
 # is read when the task runs; it must not be put in a command.
@@ -91,6 +94,14 @@ with models.DAG(
             description=(
                 "Whether to wait for Stage 1 conversion DAG via sensor. Set"
                 " False when running standalone with pre-existing checkpoints."
+            ),
+        ),
+        "smoke_only": Param(
+            default=False,
+            type="boolean",
+            description=(
+                "Whether to run only the models of the smoke set"
+                " (dags/multipod/util/test_sets.py)."
             ),
         ),
     },
@@ -259,6 +270,9 @@ with models.DAG(
       )
 
       chain(
+          # Before the sensor: Stage 1 doesn't convert the models that a
+          # smoke-only run skips.
+          test_sets.in_test_set(suite="tpu_pre_training", model=model),
           wait_for_conversion,
           training_task,
           [check_goodput_task, check_decode_task, convert_to_huggingface_task],

@@ -20,6 +20,8 @@ Serves as the shared prerequisite pipeline for MaxText E2E testing:
 - Downstream training DAGs (TPU pre-training, TPU post-training and GPU
   pre-training) listen to this DAG via ExternalTaskSensor and begin training
   as each model completes.
+- With `smoke_only`, converts only the models of the smoke set
+  (dags/multipod/util/test_sets.py).
 """
 import datetime
 
@@ -32,6 +34,7 @@ from airflow.utils.task_group import TaskGroup
 from dags.common import test_owner
 from dags.common.vm_resource import GkeClusters
 from dags.multipod.configs import gke_config
+from dags.multipod.util import test_sets
 
 # Environment variable -> Airflow Variable that holds its value. The value
 # is read when the task runs; it must not be put in a command.
@@ -98,6 +101,14 @@ with models.DAG(
                 " Post-training-only models are skipped unless TPU"
                 " post-training runs, and GPU-only models unless GPU"
                 " pre-training runs."
+            ),
+        ),
+        "smoke_only": Param(
+            default=False,
+            type="boolean",
+            description=(
+                "Whether to convert only the models of the smoke set"
+                " (dags/multipod/util/test_sets.py)."
             ),
         ),
     },
@@ -173,13 +184,11 @@ with models.DAG(
           ).run(skip_post_process=True)
       )
 
+      gates = [
+          test_sets.in_test_set(suite="checkpoint_conversion", model=model)
+      ]
       if config.get("post_training_only"):
-        chain(
-            post_training_enabled(),
-            convert_to_maxtext_task,
-        )
+        gates.append(post_training_enabled())
       elif config.get("gpu_pre_training_only"):
-        chain(
-            gpu_pre_training_enabled(),
-            convert_to_maxtext_task,
-        )
+        gates.append(gpu_pre_training_enabled())
+      chain(*gates, convert_to_maxtext_task)
