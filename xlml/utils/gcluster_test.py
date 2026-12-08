@@ -662,21 +662,41 @@ class GclusterTest(unittest.TestCase):
           cluster_name="test-cluster",
       )
 
+  @staticmethod
+  def _start_pod(name, phase="Running", deletion_timestamp=None):
+    pod = mock.MagicMock()
+    pod.metadata.name = name
+    pod.metadata.deletion_timestamp = deletion_timestamp
+    pod.status.phase = phase
+    return pod
+
+  @staticmethod
+  def _jobset(replicas, parallelism):
+    return {
+        "spec": {
+            "replicatedJobs": [{
+                "name": "main-job",
+                "replicas": replicas,
+                "template": {"spec": {"parallelism": parallelism}},
+            }]
+        }
+    }
+
+  @mock.patch("xlml.utils.gke.get_workload_jobset")
+  @mock.patch("xlml.utils.gke.get_custom_objects_api_client")
   @mock.patch("xlml.utils.gke.list_workload_pods")
   @mock.patch("xlml.utils.gke.get_core_api_client")
   def test_wait_for_workload_start_all_running(
-      self, mock_get_client, mock_list_pods
+      self, mock_get_client, mock_list_pods, mock_custom_api, mock_get_jobset
   ):
     """Returns True when all workload pods are in Running phase."""
-    mock_pod1 = mock.MagicMock()
-    mock_pod1.metadata.name = "test-workload-0"
-    mock_pod1.status.phase = "Running"
-    mock_pod2 = mock.MagicMock()
-    mock_pod2.metadata.name = "test-workload-1"
-    mock_pod2.status.phase = "Running"
     mock_pod_list = mock.MagicMock()
-    mock_pod_list.items = [mock_pod1, mock_pod2]
+    mock_pod_list.items = [
+        self._start_pod("test-workload-0"),
+        self._start_pod("test-workload-1"),
+    ]
     mock_list_pods.return_value = mock_pod_list
+    mock_get_jobset.return_value = self._jobset(replicas=1, parallelism=2)
 
     started = gke.wait_for_workload_start.function(
         workload_id="test-workload",
@@ -687,7 +707,71 @@ class GclusterTest(unittest.TestCase):
         workload_kind=gke.WorkloadKind.JOBSET,
     )
     mock_get_client.assert_called_once()
+    mock_custom_api.assert_called_once()
     self.assertTrue(started)
+
+  @mock.patch("xlml.utils.gke.get_workload_jobset")
+  @mock.patch("xlml.utils.gke.get_custom_objects_api_client")
+  @mock.patch("xlml.utils.gke.list_workload_pods")
+  @mock.patch("xlml.utils.gke.get_core_api_client")
+  def test_wait_for_workload_start_only_some_jobset_pods_listed(
+      self, mock_get_client, mock_list_pods, mock_custom_api, mock_get_jobset
+  ):
+    """Returns False when the Running pods are only part of the JobSet's pods.
+
+    While the JobSet restarts, the Job of one slice can be listed with all of
+    its pods Running while the Job of the other slice is being recreated.
+    """
+    mock_pod_list = mock.MagicMock()
+    mock_pod_list.items = [
+        self._start_pod("test-workload-main-job-1-0"),
+        self._start_pod("test-workload-main-job-1-1"),
+    ]
+    mock_list_pods.return_value = mock_pod_list
+    mock_get_jobset.return_value = self._jobset(replicas=2, parallelism=2)
+
+    started = gke.wait_for_workload_start.function(
+        workload_id="test-workload",
+        project_id="test-project",
+        region="us-central1",
+        cluster_name="test-cluster",
+        use_pathways=False,
+        workload_kind=gke.WorkloadKind.JOBSET,
+    )
+    mock_get_client.assert_called_once()
+    mock_custom_api.assert_called_once()
+    self.assertFalse(started)
+
+  @mock.patch("xlml.utils.gke.get_workload_jobset")
+  @mock.patch("xlml.utils.gke.get_custom_objects_api_client")
+  @mock.patch("xlml.utils.gke.list_workload_pods")
+  @mock.patch("xlml.utils.gke.get_core_api_client")
+  def test_wait_for_workload_start_skips_pods_being_deleted(
+      self, mock_get_client, mock_list_pods, mock_custom_api, mock_get_jobset
+  ):
+    """Returns False when one of the Running pods is being deleted."""
+    mock_pod_list = mock.MagicMock()
+    mock_pod_list.items = [
+        self._start_pod("test-workload-0"),
+        self._start_pod(
+            "test-workload-1",
+            deletion_timestamp=datetime.datetime(2026, 11, 28, 18, 36),
+        ),
+    ]
+    mock_list_pods.return_value = mock_pod_list
+    mock_get_jobset.return_value = self._jobset(replicas=1, parallelism=2)
+
+    started = gke.wait_for_workload_start.function(
+        workload_id="test-workload",
+        project_id="test-project",
+        region="us-central1",
+        cluster_name="test-cluster",
+        use_pathways=False,
+        workload_kind=gke.WorkloadKind.JOBSET,
+    )
+    mock_get_client.assert_called_once()
+    mock_custom_api.assert_called_once()
+    self.assertFalse(started)
 
   @mock.patch("xlml.utils.gke.list_workload_pods")
   @mock.patch("xlml.utils.gke.get_core_api_client")

@@ -182,6 +182,27 @@ def get_workload_jobset(
     return None
 
 
+def expected_jobset_pod_count(
+    jobset: Dict[str, Any], use_pathways: bool
+) -> int:
+  """Returns how many pods `list_workload_pods` lists once all have started.
+
+  That is replicas x parallelism summed over the JobSet's replicated jobs, or
+  over the Pathways head only when `use_pathways` is set, matching the Jobs that
+  `get_workload_jobs` selects.
+  """
+  replicated_jobs = jobset.get("spec", {}).get("replicatedJobs", [])
+  if use_pathways:
+    replicated_jobs = [
+        rj for rj in replicated_jobs if rj.get("name") == "pathways-head"
+    ]
+  return sum(
+      rj.get("replicas", 1)
+      * rj.get("template", {}).get("spec", {}).get("parallelism", 1)
+      for rj in replicated_jobs
+  )
+
+
 def print_container_logs(
     core_api: kubernetes.client.CoreV1Api,
     namespace: str,
@@ -358,7 +379,11 @@ def wait_for_workload_start(
     workload_kind: WorkloadKind,
     namespace: str = "default",
 ) -> bool:
-  """Wait for workload to start running."""
+  """Wait for workload to start running.
+
+  For a JobSet, all of its pods (replicas x parallelism) must be running or have
+  succeeded, not only the pods listed at the time.
+  """
   core_api = get_core_api_client(project_id, region, cluster_name)
   pods = list_workload_pods(
       core_api,
@@ -393,6 +418,31 @@ def wait_for_workload_start(
         f"Workload {workload_id} failed during startup with pod phase:"
         f" Failed. Link to logs: {url}"
     )
+
+  if workload_kind == WorkloadKind.JOBSET:
+    # The listed pods can be only part of the workload: the pods of a Job being
+    # deleted are not listed, and a Job being (re)created may not have created
+    # all of its pods yet, e.g. while the JobSet restarts.
+    jobset = get_workload_jobset(
+        get_custom_objects_api_client(project_id, region, cluster_name),
+        workload_id,
+        namespace=namespace,
+    )
+    if not jobset:
+      return False
+    expected = expected_jobset_pod_count(jobset, use_pathways)
+    # A pod being deleted is left over from a previous attempt.
+    started = [
+        pod
+        for pod in states.running + states.succeeded
+        if not pod.metadata.deletion_timestamp
+    ]
+    if len(started) < expected:
+      logging.info(
+          f"{len(started)} of {expected} pod(s) of workload {workload_id} have"
+          " started; waiting for the rest."
+      )
+      return False
 
   logging.info("All pod(s) phase are ready to run.")
   return True
