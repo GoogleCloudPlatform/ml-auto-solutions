@@ -111,10 +111,11 @@ with models.DAG(
           name="mtc",  # Multi-tier Checkpointing
           enable_multi_tier_checkpointing=True,
       ),
-      test_config_util.Checkpointing(
-          name="emc",  # Emergency Checkpointing
-          enable_multi_tier_checkpointing=False,
-      ),
+      # TODO(b/594995605): Uncomment once a customer uses EMC.
+      # test_config_util.Checkpointing(
+      #     name="emc",  # Emergency Checkpointing
+      #     enable_multi_tier_checkpointing=False,
+      # ),
   ]:
     with TaskGroup(
         group_id=f"maxtext_{checkpointing.name}_orbax_save_local",
