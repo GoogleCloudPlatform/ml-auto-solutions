@@ -13,21 +13,23 @@
 # limitations under the License.
 
 """
-MaxText E2E Tests Orchestrator DAG.
+MaxText E2E Tests Orchestrator DAGs.
 
-Coordinates the multi-stage MaxText end-to-end testing pipeline for GitHub CI:
+maxtext_e2e_tests is the DAG that the MaxText GitHub workflows trigger:
 1. Stage 1 (maxtext_e2e_checkpoint_conversion):
    Converts Hugging Face checkpoints to MaxText format on CPU clusters.
-2. Stage 2 (maxtext_e2e_tpu_pre_training, maxtext_e2e_tpu_post_training &
-   maxtext_e2e_gpu_pre_training):
-   Triggers the TPU pre-training, TPU post-training and GPU pre-training
-   test suites once checkpoints are ready.
+2. Stage 2:
+   Triggers maxtext_e2e_tpu_tests, which runs the TPU pre-training and
+   post-training suites (maxtext_e2e_tpu_pre_training and
+   maxtext_e2e_tpu_post_training), and maxtext_e2e_gpu_tests, which runs the
+   GPU pre-training suite (maxtext_e2e_gpu_pre_training), once checkpoints are
+   ready. The results show in these child DAGs, one per accelerator.
    The `test_scope` param selects which of the suites run, so the TPU and GPU
    image pipelines can each test their own images (`tpu` and
    `gpu-pre-training`), and manual runs can exercise a single suite without
    burning TPU or GPU capacity on the others.
 3. Callbacks & Reporting:
-   Fires GitHub repository_dispatch events upon stage completion
+   The child DAGs fire GitHub repository_dispatch events upon stage completion
    for automated CI. The post-training callback also sends the digests of the
    Pathways server images that the workloads ran.
 """
@@ -115,6 +117,81 @@ def test_scope_enabled(required_scope: int) -> bool:
   return bool(_get_test_scope() & TestScope(required_scope))
 
 
+def _e2e_params() -> dict[str, Param]:
+  """Returns the params of maxtext_e2e_tests, which its child DAGs share."""
+  return {
+      "build_mode": Param(
+          type="string",
+          description="Build mode: stable, nightly, or release_candidate",
+      ),
+      "commit_sha": Param(
+          type="string",
+          description="Commit SHA being tested",
+      ),
+      "github_run_id": Param(
+          type="string",
+          description="GitHub Actions run ID of the original build workflow",
+      ),
+      "github_repo": Param(
+          type="string",
+          description="GitHub repository in owner/repo format",
+      ),
+      "github_token": Param(
+          type="string",
+          description=(
+              "GitHub PAT used to fire the repository_dispatch callback"
+          ),
+      ),
+      "test_scope": Param(
+          default="all",
+          type="string",
+          enum=[
+              "all",
+              "tpu",
+              "tpu-pre-training",
+              "tpu-post-training",
+              "gpu-pre-training",
+          ],
+          description=(
+              "Which Stage 2 suites to run; tpu runs both TPU suites."
+              " Checkpoint conversion always runs because every suite"
+              " consumes its checkpoints."
+          ),
+      ),
+      "docker_images": Param(
+          type="object",
+          description=(
+              "Mapping of suite keys ('tpu_pre_training',"
+              " 'tpu_post_training', 'gpu_pre_training') to full Docker"
+              " image URIs."
+          ),
+      ),
+  }
+
+
+def _child_conf(image_keys: tuple[str, ...]) -> dict:
+  """Returns the conf that maxtext_e2e_tests passes to a child DAG.
+
+  A dict rather than a JSON string, because Airflow masks rendered values by
+  key: this way `github_token` is hidden in the stored rendered fields.
+  """
+  return {
+      "build_mode": "{{ params.build_mode }}",
+      "commit_sha": "{{ params.commit_sha }}",
+      "github_run_id": "{{ params.github_run_id }}",
+      "github_repo": "{{ params.github_repo }}",
+      "github_token": "{{ params.github_token }}",
+      "test_scope": "{{ params.test_scope }}",
+      # One template per image: a template of the whole mapping renders to a
+      # string, which the child's object param rejects. An image the run
+      # didn't pass renders as '', and only its own suite would use it.
+      "docker_images": {
+          key: f"{{{{ params.docker_images.get('{key}', '') }}}}"
+          for key in image_keys
+      },
+  }
+
+
 with models.DAG(
     dag_id="maxtext_e2e_tests",
     schedule=None,
@@ -127,54 +204,7 @@ with models.DAG(
     ],
     start_date=datetime.datetime(2026, 6, 10),
     catchup=False,
-    params={
-        "build_mode": Param(
-            type="string",
-            description="Build mode: stable, nightly, or release_candidate",
-        ),
-        "commit_sha": Param(
-            type="string",
-            description="Commit SHA being tested",
-        ),
-        "github_run_id": Param(
-            type="string",
-            description="GitHub Actions run ID of the original build workflow",
-        ),
-        "github_repo": Param(
-            type="string",
-            description="GitHub repository in owner/repo format",
-        ),
-        "github_token": Param(
-            type="string",
-            description=(
-                "GitHub PAT used to fire the repository_dispatch callback"
-            ),
-        ),
-        "test_scope": Param(
-            default="all",
-            type="string",
-            enum=[
-                "all",
-                "tpu",
-                "tpu-pre-training",
-                "tpu-post-training",
-                "gpu-pre-training",
-            ],
-            description=(
-                "Which Stage 2 suites to run; tpu runs both TPU suites."
-                " Checkpoint conversion always runs because every suite"
-                " consumes its checkpoints."
-            ),
-        ),
-        "docker_images": Param(
-            type="object",
-            description=(
-                "Mapping of suite keys ('tpu_pre_training',"
-                " 'tpu_post_training', 'gpu_pre_training') to full Docker"
-                " image URIs."
-            ),
-        ),
-    },
+    params=_e2e_params(),
 ) as dag:
   validate_task = validate_git_trigger(
       repo="{{ params.github_repo }}",
@@ -198,6 +228,60 @@ with models.DAG(
       wait_for_completion=False,
   )
 
+  # The child DAGs get this run's params, and its logical date, so that their
+  # Stage 2 DAGs find the checkpoints of this run's conversion. They report
+  # their own results, so the triggers don't wait for them.
+  trigger_tpu_tests = TriggerDagRunOperator(
+      task_id="trigger_tpu_tests",
+      trigger_dag_id="maxtext_e2e_tpu_tests",
+      trigger_run_id="{{ run_id }}__tpu",
+      execution_date="{{ logical_date }}",
+      conf=_child_conf(("tpu_pre_training", "tpu_post_training")),
+      wait_for_completion=False,
+  )
+
+  trigger_gpu_tests = TriggerDagRunOperator(
+      task_id="trigger_gpu_tests",
+      trigger_dag_id="maxtext_e2e_gpu_tests",
+      trigger_run_id="{{ run_id }}__gpu",
+      execution_date="{{ logical_date }}",
+      conf=_child_conf(("gpu_pre_training",)),
+      wait_for_completion=False,
+  )
+
+  # Checkpoint conversion is never gated: every suite waits on its per-model
+  # task groups through an ExternalTaskSensor and shares the converted
+  # checkpoints.
+  chain(
+      validate_task,
+      trigger_checkpoint_conversion,
+  )
+  chain(
+      validate_task,
+      test_scope_enabled.override(task_id="tpu_tests_enabled")(
+          TestScope.TPU.value
+      ),
+      trigger_tpu_tests,
+  )
+  chain(
+      validate_task,
+      test_scope_enabled.override(task_id="gpu_tests_enabled")(
+          TestScope.GPU_PRE_TRAINING.value
+      ),
+      trigger_gpu_tests,
+  )
+
+
+with models.DAG(
+    dag_id="maxtext_e2e_tpu_tests",
+    schedule=None,
+    tags=["maxtext", "e2e", "tpu", "pre-training", "post-training"],
+    start_date=datetime.datetime(2026, 6, 10),
+    catchup=False,
+    params=_e2e_params(),
+) as tpu_dag:
+  shared_run_name = "e2e-{{ params.github_run_id }}"
+
   trigger_pre_training = TriggerDagRunOperator(
       task_id="trigger_tpu_pre_training",
       trigger_dag_id="maxtext_e2e_tpu_pre_training",
@@ -218,19 +302,6 @@ with models.DAG(
       execution_date="{{ logical_date }}",
       conf={
           "docker_image": TPU_POST_TRAINING_DOCKER_IMAGE,
-          "run_name": shared_run_name,
-      },
-      wait_for_completion=True,
-      poke_interval=600,  # check every 10 minutes for child DAG completion
-  )
-
-  trigger_gpu_pre_training = TriggerDagRunOperator(
-      task_id="trigger_gpu_pre_training",
-      trigger_dag_id="maxtext_e2e_gpu_pre_training",
-      trigger_run_id="{{ run_id }}__gpu_pre_training",
-      execution_date="{{ logical_date }}",
-      conf={
-          "docker_image": GPU_PRE_TRAINING_DOCKER_IMAGE,
           "run_name": shared_run_name,
       },
       wait_for_completion=True,
@@ -287,6 +358,46 @@ with models.DAG(
       },
   )
 
+  chain(
+      test_scope_enabled.override(task_id="pre_training_enabled")(
+          TestScope.TPU_PRE_TRAINING.value
+      ),
+      trigger_pre_training,
+      github_callback_pre_training,
+  )
+  chain(
+      test_scope_enabled.override(task_id="post_training_enabled")(
+          TestScope.TPU_POST_TRAINING.value
+      ),
+      trigger_post_training,
+      read_pathways_server_digests,
+      github_callback_post_training,
+  )
+
+
+with models.DAG(
+    dag_id="maxtext_e2e_gpu_tests",
+    schedule=None,
+    tags=["maxtext", "e2e", "gpu", "pre-training"],
+    start_date=datetime.datetime(2026, 6, 10),
+    catchup=False,
+    params=_e2e_params(),
+) as gpu_dag:
+  shared_run_name = "e2e-{{ params.github_run_id }}"
+
+  trigger_gpu_pre_training = TriggerDagRunOperator(
+      task_id="trigger_gpu_pre_training",
+      trigger_dag_id="maxtext_e2e_gpu_pre_training",
+      trigger_run_id="{{ run_id }}__gpu_pre_training",
+      execution_date="{{ logical_date }}",
+      conf={
+          "docker_image": GPU_PRE_TRAINING_DOCKER_IMAGE,
+          "run_name": shared_run_name,
+      },
+      wait_for_completion=True,
+      poke_interval=600,  # check every 10 minutes for child DAG completion
+  )
+
   github_callback_gpu_pre_training = (
       trigger_github_repository_dispatch.override(
           task_id="fire_github_callback_gpu_pre_training",
@@ -309,35 +420,4 @@ with models.DAG(
       )
   )
 
-  # Checkpoint conversion is never gated: every suite waits on its per-model
-  # task groups through an ExternalTaskSensor and shares the converted
-  # checkpoints.
-  chain(
-      validate_task,
-      trigger_checkpoint_conversion,
-  )
-  chain(
-      validate_task,
-      test_scope_enabled.override(task_id="pre_training_enabled")(
-          TestScope.TPU_PRE_TRAINING.value
-      ),
-      trigger_pre_training,
-      github_callback_pre_training,
-  )
-  chain(
-      validate_task,
-      test_scope_enabled.override(task_id="post_training_enabled")(
-          TestScope.TPU_POST_TRAINING.value
-      ),
-      trigger_post_training,
-      read_pathways_server_digests,
-      github_callback_post_training,
-  )
-  chain(
-      validate_task,
-      test_scope_enabled.override(task_id="gpu_pre_training_enabled")(
-          TestScope.GPU_PRE_TRAINING.value
-      ),
-      trigger_gpu_pre_training,
-      github_callback_gpu_pre_training,
-  )
+  chain(trigger_gpu_pre_training, github_callback_gpu_pre_training)
