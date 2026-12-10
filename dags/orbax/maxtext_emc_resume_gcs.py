@@ -12,7 +12,6 @@ import datetime
 from airflow import models
 from airflow.utils.trigger_rule import TriggerRule
 
-from dags import composer_env
 from dags.common import test_owner
 from dags.common.vm_resource import GkeClusters
 from dags.multipod.configs import gke_config
@@ -21,7 +20,9 @@ from dags.orbax.util import test_config_util
 from dags.orbax.util import checkpoint_util
 from xlml.utils.gke import zone_to_region
 
-SCHEDULE = "15 14 * * *" if composer_env.is_prod_env() else None
+# TODO(b/594995605): Restore the prod schedule "15 14 * * *" once a customer
+# uses EMC. Until then, the DAG only runs when triggered manually.
+SCHEDULE = None
 DAG_TEST_NAME = "maxtext_emc_resume_from_gcs"
 
 with models.DAG(
