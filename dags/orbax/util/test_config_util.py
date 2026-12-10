@@ -37,21 +37,15 @@ DOCKER_IMAGES_AXLEARN = [(
     DockerImage.AXLEARN_CUSTOM,
 )]
 
-# Valid models and sizes for current Maxtext Repository.
+# Model families retained under the MaxText lifecycle policy
+# (see AI-Hypercomputer/maxtext#6630).
 MODELS = {
-    "deepseek2",
     "deepseek3",
-    "gemma",
-    "gemma2",
     "gemma3",
     "gpt",
-    "gpt3",
-    "llama2",
-    "llama3",
     "llama3.1",
     "llama3.3",
     "llama4",
-    "mistral",
     "qwen3",
 }
 
