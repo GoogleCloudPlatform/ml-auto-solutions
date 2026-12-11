@@ -411,7 +411,7 @@ class SafetensorsUtilTest(unittest.TestCase):
           encoding="utf-8",
       )
       ref_log.write_text(
-          "[to_maxtext] HF snapshot_download completed in 52.10s\n"
+          "[to_maxtext] GCS cache copy completed in 52s\n"
           "Elapse for transform: 0.50 min\n"
           "Overall Elapse: 3.50 min\n",
           encoding="utf-8",
@@ -474,7 +474,10 @@ class SafetensorsUtilTest(unittest.TestCase):
       to_mt = safetensors_util.parse_to_maxtext_log(
           ref_log.read_text(encoding="utf-8")
       )
-      self.assertEqual(to_mt["hf_download_seconds"], 52.1)
+      self.assertEqual(to_mt["gcs_to_local_seconds"], 52.0)
+      # The totals start at the GCS cache: copy + conversion
+      self.assertEqual(to_mt["total_no_step1_seconds"], 262.0)
+      self.assertEqual(to_mt["total_e2e_seconds"], 262.0)
       self.assertEqual(to_mt["offline_convert_transform_seconds"], 30.0)
       self.assertEqual(to_mt["offline_convert_save_orbax_seconds"], 180.0)
       self.assertEqual(to_mt["offline_convert_total_seconds"], 210.0)
@@ -711,7 +714,7 @@ class SafetensorsUtilTest(unittest.TestCase):
           encoding="utf-8",
       )
       ref_log_path.write_text(
-          "[to_maxtext] HF snapshot_download completed in 40.00s\n"
+          "[to_maxtext] GCS cache copy completed in 40s\n"
           "Elapse for transform: 1.00 min\n"
           "Overall Elapse: 4.00 min\n",
           encoding="utf-8",
@@ -829,11 +832,19 @@ class SafetensorsUtilTest(unittest.TestCase):
         }
         self.assertEqual(report["log_urls"], expected_urls)
         self.assertEqual(report["stage_timings"]["log_urls"], expected_urls)
+        to_mt = report["stage_timings"]["to_maxtext"]
+        self.assertEqual(to_mt["gcs_to_local_seconds"], 40.0)
+        self.assertNotIn("hf_download_seconds", to_mt)
+        self.assertIsNotNone(to_mt["orbax_restore_seconds"])
+        # Both paths start at the GCS cache: copy + conversion + restore, and
+        # the same HF -> GCS time (0.01 s) on top for the end-to-end total
         self.assertEqual(
-            report["stage_timings"]["to_maxtext"]["hf_download_seconds"], 40.0
+            to_mt["total_no_step1_seconds"],
+            round(40.0 + 240.0 + to_mt["orbax_restore_seconds"], 3),
         )
-        self.assertIsNotNone(
-            report["stage_timings"]["to_maxtext"]["orbax_restore_seconds"]
+        self.assertEqual(
+            to_mt["total_e2e_seconds"],
+            round(0.01 + to_mt["total_no_step1_seconds"], 3),
         )
 
         # Mutate one checkpoint leaf and verify CLI exits with status 1
@@ -1657,8 +1668,8 @@ class SafetensorsUtilTest(unittest.TestCase):
       )
       self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
-    # Both specs' `safetensors-dyn` jobs start after the CPU job ends; `to-mt`
-    # downloads from Hugging Face by itself and does not wait for it.
+    # Both TPU jobs read the weights from the GCS cache. `safetensors-dyn`
+    # starts after the CPU job ends, and `to-mt` after `safetensors-dyn`.
     hf_task_ids = {
         t.task_id for t in test_dag.tasks if t.task_id.startswith("hf-to-gcs-")
     }
@@ -1673,7 +1684,20 @@ class SafetensorsUtilTest(unittest.TestCase):
         if t.task_id.startswith(f"{spec.group_id}.to-mt"):
           to_mt_upstream |= t.upstream_task_ids
       self.assertTrue(dyn_upstream & hf_task_ids, msg=spec.group_id)
-      self.assertFalse(to_mt_upstream & hf_task_ids, msg=spec.group_id)
+      self.assertTrue(
+          any(u.startswith(dyn_prefix) for u in to_mt_upstream),
+          msg=spec.group_id,
+      )
+      # `safetensors-dyn` does not depend on the gate or on `to-mt`, so it
+      # also runs in `e2e_only` mode
+      self.assertFalse(
+          any(
+              u.startswith(f"{spec.group_id}.to-mt")
+              or u.endswith("check_comparison_enabled")
+              for u in dyn_upstream
+          ),
+          msg=spec.group_id,
+      )
 
     # Without an `hf-to-gcs` group the spec group still builds (no dependency)
     with models.DAG(
@@ -1804,17 +1828,17 @@ class SafetensorsUtilTest(unittest.TestCase):
         ),
     )
 
-  def test_to_maxtext_log_without_download_line(self):
-    # No download line (or a malformed log): the totals stay defined
-    no_download = safetensors_util.parse_to_maxtext_log(
+  def test_to_maxtext_log_without_copy_line(self):
+    # No copy line (or a malformed log): the totals stay defined
+    no_copy = safetensors_util.parse_to_maxtext_log(
         "Overall Elapse: 2.00 min\n"
     )
-    self.assertIsNone(no_download["hf_download_seconds"])
-    self.assertEqual(no_download["total_no_step1_seconds"], 120.0)
-    self.assertEqual(no_download["total_e2e_seconds"], 120.0)
-    self.assertNotIn("gcs_to_local_seconds", no_download)
+    self.assertIsNone(no_copy["gcs_to_local_seconds"])
+    self.assertEqual(no_copy["total_no_step1_seconds"], 120.0)
+    self.assertEqual(no_copy["total_e2e_seconds"], 120.0)
+    self.assertNotIn("hf_download_seconds", no_copy)
     empty = safetensors_util.parse_to_maxtext_log("")
-    self.assertIsNone(empty["hf_download_seconds"])
+    self.assertIsNone(empty["gcs_to_local_seconds"])
     self.assertIsNone(empty["total_e2e_seconds"])
 
   def test_prestage_cmds_verify_only_and_gcs_paths_keep_jinja(self):

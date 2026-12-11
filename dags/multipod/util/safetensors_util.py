@@ -658,8 +658,8 @@ _RE_LOAD_DYN_STAGE3 = re.compile(
 _RE_LOAD_DYN_TOTAL = re.compile(
     r"Total safetensors_dynamic duration:\s*([0-9.]+)s"
 )
-_RE_TO_MT_HF_DOWNLOAD = re.compile(
-    r"\[to_maxtext\] HF snapshot_download completed in ([0-9.]+)s"
+_RE_TO_MT_GCS_COPY = re.compile(
+    r"\[to_maxtext\] GCS cache copy completed in ([0-9.]+)s"
 )
 _RE_TO_MT_TRANSFORM_MIN = re.compile(r"Elapse for transform:\s*([0-9.]+)\s*min")
 _RE_TO_MT_OVERALL_MIN = re.compile(r"Overall Elapse:\s*([0-9.]+)\s*min")
@@ -745,7 +745,7 @@ def parse_safetensors_dynamic_log(
 
 def parse_to_maxtext_log(log_text: str) -> dict[str, Any]:
   """Extracts `to_maxtext` stage timings from Pod-0 logs."""
-  hf_download_s = _match_last_float(_RE_TO_MT_HF_DOWNLOAD, log_text)
+  gcs_to_local_s = _match_last_float(_RE_TO_MT_GCS_COPY, log_text)
   transform_min = _match_last_float(_RE_TO_MT_TRANSFORM_MIN, log_text)
   overall_min = _match_last_float(_RE_TO_MT_OVERALL_MIN, log_text)
 
@@ -758,18 +758,21 @@ def parse_to_maxtext_log(log_text: str) -> dict[str, Any]:
       if (overall_s is not None and transform_s is not None)
       else None
   )
+  # Both totals start at the shared GCS cache; `compare` adds the Orbax
+  # restore and, for `total_e2e_seconds`, the HF -> GCS time of `hf-to-gcs`.
+  total_s = (
+      round((gcs_to_local_s or 0.0) + overall_s, 3)
+      if overall_s is not None
+      else None
+  )
   return {
-      "hf_download_seconds": hf_download_s,
+      "gcs_to_local_seconds": gcs_to_local_s,
       "offline_convert_transform_seconds": transform_s,
       "offline_convert_save_orbax_seconds": save_orbax_s,
       "offline_convert_total_seconds": overall_s,
       "orbax_restore_seconds": None,
-      "total_no_step1_seconds": overall_s,
-      "total_e2e_seconds": (
-          round((hf_download_s or 0.0) + overall_s, 3)
-          if overall_s is not None
-          else None
-      ),
+      "total_no_step1_seconds": total_s,
+      "total_e2e_seconds": total_s,
   }
 
 
@@ -1235,13 +1238,18 @@ def run_compare(
       to_mt["orbax_restore_seconds"] = in_memory_summary["ref_load_seconds"]
     conv_s = to_mt.get("offline_convert_total_seconds")
     rest_s = to_mt.get("orbax_restore_seconds")
+    dyn_st = stage_timings.get("safetensors_dynamic") or {}
     if conv_s is not None or rest_s is not None:
-      no_s1 = round((conv_s or 0.0) + (rest_s or 0.0), 3)
+      no_s1 = round(
+          (to_mt.get("gcs_to_local_seconds") or 0.0)
+          + (conv_s or 0.0)
+          + (rest_s or 0.0),
+          3,
+      )
       to_mt["total_no_step1_seconds"] = no_s1
       to_mt["total_e2e_seconds"] = round(
-          (to_mt.get("hf_download_seconds") or 0.0) + no_s1, 3
+          (dyn_st.get("hf_to_gcs_seconds") or 0.0) + no_s1, 3
       )
-    dyn_st = stage_timings.get("safetensors_dynamic") or {}
     dyn_no_s1 = dyn_st.get("total_no_step1_seconds") or dyn_st.get(
         "total_dynamic_load_seconds"
     )

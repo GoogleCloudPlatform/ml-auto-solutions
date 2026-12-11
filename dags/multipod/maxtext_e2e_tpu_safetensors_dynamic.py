@@ -32,8 +32,10 @@ manual run can set `run_mode` itself.
 
 In both modes an `hf-to-gcs` job per model first copies the Hugging Face
 `.safetensors` shards into the shared GCS cache on a CPU node. The TPU jobs
-only check that cache, so they never download and a restarted TPU job never
-repeats the download.
+read the weights from that cache only, so a restarted TPU job never repeats
+the download. In `compare` mode `to-mt` starts after `safetensors-dyn`, so the
+two paths do not read GCS at the same time and their stage timings are
+comparable.
 """
 
 import dataclasses
@@ -462,16 +464,19 @@ def create_safetensors_comparison_task_group(
               f"gsutil -m rm -rf {to_maxtext_dir} {train_ref_dir} || true; "
               "fi"
           ),
+          # The config and tokenizer files are small and come from the Hub;
+          # the weights come from the shared GCS cache, like `safetensors-dyn`.
           (
-              'python3 -c "import os, time, huggingface_hub as h; '
-              "t0 = time.time(); "
+              'python3 -c "import os, huggingface_hub as h; '
               f"h.snapshot_download('{hf_repo}', local_dir='{local_hf_dir}', "
-              "allow_patterns=["
-              "'*.safetensors','*.json','*.model','*.txt','*.jinja','*.py'"
-              "], "
-              "token=os.environ.get('HF_TOKEN'), max_workers=16); "
-              "print(f'[to_maxtext] HF snapshot_download completed in "
-              "{time.time() - t0:.2f}s', flush=True)\""
+              "allow_patterns=['*.json','*.model','*.txt','*.jinja','*.py'], "
+              "token=os.environ.get('HF_TOKEN'))\""
+          ),
+          (
+              "SECONDS=0 && "
+              f"gsutil -m -q cp '{shared_hf_gcs_cache}/*.safetensors' "
+              f"{local_hf_dir}/ && "
+              'echo "[to_maxtext] GCS cache copy completed in ${SECONDS}s"'
           ),
           *spec.to_maxtext_setup_cmds,
           (
@@ -595,6 +600,9 @@ def create_safetensors_comparison_task_group(
       ).run(skip_post_process=True)
 
       chain(comparison_gate, to_maxtext_task)
+      # `to-mt` starts after `safetensors-dyn` (and so after `hf-to-gcs`): the
+      # two do not read GCS at the same time.
+      chain(safetensors_dynamic_task, to_maxtext_task)
       chain(
           [to_maxtext_task, safetensors_dynamic_task],
           compare_checkpoints_task,
