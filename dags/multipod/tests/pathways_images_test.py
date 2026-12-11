@@ -395,7 +395,7 @@ class DagTest(unittest.TestCase):
     self.assertEqual(write.op_kwargs["dag_run_id"], "{{ run_id }}")
 
   def test_sends_the_server_digests_with_the_post_training_result(self):
-    dag = maxtext_e2e_tests.dag
+    dag = maxtext_e2e_tests.tpu_dag
     read = dag.get_task("read_pathways_server_digests")
     callback = dag.get_task("fire_github_callback_post_training")
 
