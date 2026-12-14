@@ -236,6 +236,30 @@ class SafetensorsUtilTest(unittest.TestCase):
     self.assertEqual(checked, len(safetensors_dag.TEST_SPECS) * 3 + num_models)
     self.assertGreater(checked, 0)
 
+  def test_tpu_jobs_send_cross_slice_traffic_over_eth0_only(self):
+    # Some v6e nodes have two extra networks, which the other nodes cannot
+    # reach, so every TPU job tells Megascale to use only `eth0`.
+    self.assertIn(
+        "--megascale_grpc_interface_prefixes=eth0",
+        safetensors_dag.EXPORT_LIBTPU_INIT_ARGS,
+    )
+    tpu_jobs = 0
+    for dag_task in safetensors_dag.dag.tasks:
+      if not dag_task.task_id.endswith(".launch_workload.run_workload"):
+        continue
+      run_cmds = dag_task.op_kwargs["run_cmds"]
+      with self.subTest(task_id=dag_task.task_id):
+        if dag_task.task_id.startswith("hf-to-gcs-"):
+          # A CPU job: no libtpu.
+          self.assertNotIn("LIBTPU_INIT_ARGS", run_cmds)
+          continue
+        tpu_jobs += 1
+        self.assertEqual(
+            run_cmds.count(safetensors_dag.EXPORT_LIBTPU_INIT_ARGS), 1
+        )
+    # `safetensors-dyn`, `to-mt` and `cmp-ckpt` of every spec
+    self.assertEqual(tpu_jobs, len(safetensors_dag.TEST_SPECS) * 3)
+
   def test_parse_gcs_uri(self):
     bucket, prefix = safetensors_util.parse_gcs_uri(
         "gs://ml-auto-solutions/output/hf_safetensors_cache/meta_llama/"
