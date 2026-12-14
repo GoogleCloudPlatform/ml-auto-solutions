@@ -40,6 +40,7 @@ from airflow import models
 from airflow.decorators import task
 from airflow.models.baseoperator import chain
 from airflow.models.param import Param
+from airflow.operators.empty import EmptyOperator
 from airflow.operators.python import get_current_context
 from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.utils.trigger_rule import TriggerRule
@@ -115,6 +116,24 @@ def test_scope_enabled(required_scope: int) -> bool:
   DAG serialization.
   """
   return bool(_get_test_scope() & TestScope(required_scope))
+
+
+@task
+def select_child_dags(test_scope: str, run_id: str) -> list[dict[str, str]]:
+  """Returns the trigger kwargs of the child DAGs that `test_scope` selects.
+
+  Mapping one trigger over them leaves no skipped task in the parent. They go
+  through XCom, so they hold no secrets: the conf stays in the trigger.
+  """
+  scope = TestScope.from_string(test_scope)
+  return [
+      {"trigger_dag_id": dag_id, "trigger_run_id": f"{run_id}__{suffix}"}
+      for dag_id, suffix, required in (
+          ("maxtext_e2e_tpu_tests", "tpu", TestScope.TPU),
+          ("maxtext_e2e_gpu_tests", "gpu", TestScope.GPU_PRE_TRAINING),
+      )
+      if scope & required
+  ]
 
 
 def _e2e_params() -> dict[str, Param]:
@@ -231,23 +250,18 @@ with models.DAG(
   # The child DAGs get this run's params, and its logical date, so that their
   # Stage 2 DAGs find the checkpoints of this run's conversion. They report
   # their own results, so the triggers don't wait for them.
-  trigger_tpu_tests = TriggerDagRunOperator(
-      task_id="trigger_tpu_tests",
-      trigger_dag_id="maxtext_e2e_tpu_tests",
-      trigger_run_id="{{ run_id }}__tpu",
-      execution_date="{{ logical_date }}",
-      conf=_child_conf(("tpu_pre_training", "tpu_post_training")),
-      wait_for_completion=False,
+  child_dag_runs = select_child_dags(
+      test_scope="{{ params.test_scope }}", run_id="{{ run_id }}"
   )
-
-  trigger_gpu_tests = TriggerDagRunOperator(
-      task_id="trigger_gpu_tests",
-      trigger_dag_id="maxtext_e2e_gpu_tests",
-      trigger_run_id="{{ run_id }}__gpu",
+  trigger_child_dags = TriggerDagRunOperator.partial(
+      task_id="trigger_child_dags",
       execution_date="{{ logical_date }}",
-      conf=_child_conf(("gpu_pre_training",)),
+      conf=_child_conf(
+          ("tpu_pre_training", "tpu_post_training", "gpu_pre_training")
+      ),
       wait_for_completion=False,
-  )
+      map_index_template="{{ task.trigger_dag_id }}",
+  ).expand_kwargs(child_dag_runs)
 
   # Checkpoint conversion is never gated: every suite waits on its per-model
   # task groups through an ExternalTaskSensor and shares the converted
@@ -256,20 +270,7 @@ with models.DAG(
       validate_task,
       trigger_checkpoint_conversion,
   )
-  chain(
-      validate_task,
-      test_scope_enabled.override(task_id="tpu_tests_enabled")(
-          TestScope.TPU.value
-      ),
-      trigger_tpu_tests,
-  )
-  chain(
-      validate_task,
-      test_scope_enabled.override(task_id="gpu_tests_enabled")(
-          TestScope.GPU_PRE_TRAINING.value
-      ),
-      trigger_gpu_tests,
-  )
+  chain(validate_task, child_dag_runs, trigger_child_dags)
 
 
 with models.DAG(
@@ -373,6 +374,10 @@ with models.DAG(
       read_pathways_server_digests,
       github_callback_post_training,
   )
+  # Fail the run when a suite fails: the callbacks succeed after reporting a
+  # failure, and Airflow sets the state of a run from its last tasks.
+  chain(trigger_pre_training, EmptyOperator(task_id="pre_training_passed"))
+  chain(trigger_post_training, EmptyOperator(task_id="post_training_passed"))
 
 
 with models.DAG(
@@ -421,3 +426,7 @@ with models.DAG(
   )
 
   chain(trigger_gpu_pre_training, github_callback_gpu_pre_training)
+  # Fail the run when the suite fails, as in maxtext_e2e_tpu_tests.
+  chain(
+      trigger_gpu_pre_training, EmptyOperator(task_id="gpu_pre_training_passed")
+  )

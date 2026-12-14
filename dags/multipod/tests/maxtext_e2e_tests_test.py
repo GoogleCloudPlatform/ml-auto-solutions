@@ -34,10 +34,8 @@ class MaxTextE2eTestsTest(unittest.TestCase):
         {
             "validate_git_trigger",
             "trigger_checkpoint_conversion",
-            "tpu_tests_enabled",
-            "trigger_tpu_tests",
-            "gpu_tests_enabled",
-            "trigger_gpu_tests",
+            "select_child_dags",
+            "trigger_child_dags",
         },
     )
     params = {
@@ -53,32 +51,51 @@ class MaxTextE2eTestsTest(unittest.TestCase):
             "gpu_pre_training": "gpu-pre",
         },
     }
-    for task_id, child, images in (
-        (
-            "trigger_tpu_tests",
-            maxtext_e2e_tests.tpu_dag,
-            {"tpu_pre_training": "tpu-pre", "tpu_post_training": "tpu-post"},
-        ),
-        (
-            "trigger_gpu_tests",
-            maxtext_e2e_tests.gpu_dag,
-            {"gpu_pre_training": "gpu-pre"},
-        ),
+    tpu_dag, gpu_dag = maxtext_e2e_tests.tpu_dag, maxtext_e2e_tests.gpu_dag
+    tpu = {"trigger_dag_id": tpu_dag.dag_id, "trigger_run_id": "run__tpu"}
+    gpu = {"trigger_dag_id": gpu_dag.dag_id, "trigger_run_id": "run__gpu"}
+    for test_scope, children in (
+        ("all", [tpu, gpu]),
+        ("tpu", [tpu]),
+        ("tpu-pre-training", [tpu]),
+        ("tpu-post-training", [tpu]),
+        ("gpu-pre-training", [gpu]),
     ):
-      with self.subTest(task=task_id):
-        trigger = parent.get_task(task_id)
-        self.assertEqual(trigger.trigger_dag_id, child.dag_id)
-        # The child's Stage 2 sensors look for this run's conversion by
-        # logical date.
-        self.assertEqual(trigger.logical_date, "{{ logical_date }}")
-        self.assertFalse(trigger.wait_for_completion)
-        self.assertEqual(set(child.params), set(parent.params))
-        conf = trigger.render_template(trigger.conf, {"params": params})
-        self.assertEqual(set(conf), set(child.params))
-        self.assertEqual(conf, {**params, "docker_images": images})
-        # Airflow stores the rendered conf masked by key, so the token must
-        # stay under its own key.
-        self.assertEqual(redact(conf, "conf")["github_token"], "***")
+      with self.subTest(test_scope=test_scope):
+        self.assertEqual(
+            maxtext_e2e_tests.select_child_dags.function(test_scope, "run"),
+            children,
+        )
+
+    trigger = parent.get_task("trigger_child_dags")
+    # The child's Stage 2 sensors look for this run's conversion by
+    # logical date.
+    self.assertEqual(
+        trigger.partial_kwargs["execution_date"], "{{ logical_date }}"
+    )
+    self.assertFalse(trigger.partial_kwargs["wait_for_completion"])
+    conf = trigger.render_template(
+        trigger.partial_kwargs["conf"], {"params": params}
+    )
+    for child in (tpu_dag, gpu_dag):
+      self.assertEqual(set(child.params), set(parent.params))
+      self.assertEqual(set(conf), set(child.params))
+    self.assertEqual(conf, params)
+    # Airflow stores the rendered conf masked by key, so the token must
+    # stay under its own key.
+    self.assertEqual(redact(conf, "conf")["github_token"], "***")
+    # The GPU image pipeline passes only its own image.
+    gpu_only = {**params, "docker_images": {"gpu_pre_training": "gpu-pre"}}
+    self.assertEqual(
+        trigger.render_template(
+            trigger.partial_kwargs["conf"], {"params": gpu_only}
+        )["docker_images"],
+        {
+            "tpu_pre_training": "",
+            "tpu_post_training": "",
+            "gpu_pre_training": "gpu-pre",
+        },
+    )
 
   def test_each_child_dag_runs_and_reports_only_its_suites(self):
     # pylint: disable=import-outside-toplevel
@@ -111,6 +128,24 @@ class MaxTextE2eTestsTest(unittest.TestCase):
             "fire_github_callback_gpu_pre_training"
         )
     )
+
+  def test_a_failed_suite_fails_its_child_dag_run(self):
+    # pylint: disable=import-outside-toplevel
+    from dags.multipod import maxtext_e2e_tests
+
+    # Airflow sets the state of a run from its last tasks, and the callback of
+    # a failed suite succeeds.
+    tpu_dag, gpu_dag = maxtext_e2e_tests.tpu_dag, maxtext_e2e_tests.gpu_dag
+    for dag, trigger, passed in (
+        (tpu_dag, "trigger_tpu_pre_training", "pre_training_passed"),
+        (tpu_dag, "trigger_tpu_post_training", "post_training_passed"),
+        (gpu_dag, "trigger_gpu_pre_training", "gpu_pre_training_passed"),
+    ):
+      with self.subTest(task=passed):
+        task = dag.get_task(passed)
+        self.assertEqual(task.upstream_task_ids, {trigger})
+        self.assertEqual(task.trigger_rule, "all_success")
+        self.assertIn(task, dag.leaves)
 
 
 if __name__ == "__main__":
