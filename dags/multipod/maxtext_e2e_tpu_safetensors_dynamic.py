@@ -72,6 +72,16 @@ HF_TO_GCS_TIME_OUT_IN_MIN = 180
 # for that: the first slice aborts before the last slice has joined.
 JAX_DISTRIBUTED_INIT_TIMEOUT_SEC = 1800
 
+# Exported by every TPU job. `--megascale_grpc_interface_prefixes=eth0` makes
+# the cross-slice traffic (Megascale) use only `eth0`: some v6e nodes of the
+# cluster also have two extra networks, which the other nodes cannot reach.
+# Without the flag, a 2-slice job on one node of each kind hangs and fails with
+# exit code 134.
+EXPORT_LIBTPU_INIT_ARGS = (
+    'export LIBTPU_INIT_ARGS="--xla_tpu_scoped_vmem_limit_kib=20480 '
+    '--megascale_grpc_interface_prefixes=eth0"'
+)
+
 RUN_NAME_TEMPLATE = (
     "{{ params.run_name if params.run_name else 'safetensors-dynamic-' ~"
     " ts_nodash }}"
@@ -410,7 +420,7 @@ def create_safetensors_comparison_task_group(
 
     safetensors_dynamic_cmds = (
         'export HF_HOME="/mnt/shm/hf_cache"',
-        'export LIBTPU_INIT_ARGS="--xla_tpu_scoped_vmem_limit_kib=20480"',
+        EXPORT_LIBTPU_INIT_ARGS,
         safetensors_util.stage_remote_util_cmd(),
         safetensors_util.pod0_upload_log_trap_cmd(
             dyn_local_log, dyn_log_gcs, on_exit_cmd=stage_summary_trap_cmd
@@ -511,7 +521,7 @@ def create_safetensors_comparison_task_group(
 
       to_maxtext_cmds = (
           'export HF_HOME="/mnt/shm/hf_cache"',
-          'export LIBTPU_INIT_ARGS="--xla_tpu_scoped_vmem_limit_kib=20480"',
+          EXPORT_LIBTPU_INIT_ARGS,
           safetensors_util.stage_remote_util_cmd(),
           safetensors_util.pod0_upload_log_trap_cmd(ref_local_log, ref_log_gcs),
           safetensors_util.pod0_tee_cmd(
@@ -578,7 +588,7 @@ def create_safetensors_comparison_task_group(
       )
       compare_cmds = (
           'export HF_HOME="/mnt/shm/hf_cache"',
-          'export LIBTPU_INIT_ARGS="--xla_tpu_scoped_vmem_limit_kib=20480"',
+          EXPORT_LIBTPU_INIT_ARGS,
           safetensors_util.stage_remote_util_cmd(),
           safetensors_util.pod0_upload_log_trap_cmd(cmp_local_log, cmp_log_gcs),
           safetensors_util.pod0_tee_cmd(compare_cmd, cmp_local_log),
