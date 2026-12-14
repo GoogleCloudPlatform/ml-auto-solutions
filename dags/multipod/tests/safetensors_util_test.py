@@ -230,7 +230,7 @@ class SafetensorsUtilTest(unittest.TestCase):
           1,
           msg=f"Module must be embedded exactly once in {dag_task.task_id}",
       )
-    # Every phase-1 spec supports comparison, so each builds 3 workloads,
+    # Every spec supports comparison, so each builds 3 workloads,
     # and each model adds one `hf-to-gcs` workload.
     num_models = len({s.model_name for s in safetensors_dag.TEST_SPECS})
     self.assertEqual(checked, len(safetensors_dag.TEST_SPECS) * 3 + num_models)
@@ -1412,11 +1412,16 @@ class SafetensorsUtilTest(unittest.TestCase):
             "hf-to-gcs-qwen3-0_6b",
             "hf-to-gcs-gemma2-2b",
             "hf-to-gcs-llama3_1-70b",
+            "hf-to-gcs-gemma3-4b",
+            "hf-to-gcs-llama3_1-8b",
+            "hf-to-gcs-qwen3-8b",
+            "hf-to-gcs-qwen3-14b",
+            "hf-to-gcs-qwen3-32b",
         },
     )
     group_ids = all_group_ids - hf_to_gcs_ids
     self.assertEqual(len(group_ids), len(safetensors_dag.TEST_SPECS))
-    # Phase 1: three models, each with 1 and 2 slices on the v6e cluster
+    # Phases 1 and 2: each model with 1 and 2 slices on the v6e cluster
     self.assertEqual(
         group_ids,
         {
@@ -1426,6 +1431,17 @@ class SafetensorsUtilTest(unittest.TestCase):
             "gemma2-2b-2x-v6e-8",
             "llama3_1-70b-v6e-64",
             "llama3_1-70b-2x-v6e-64",
+            # Phase 2, dense models
+            "gemma3-4b-v6e-8",
+            "gemma3-4b-2x-v6e-8",
+            "llama3_1-8b-v6e-8",
+            "llama3_1-8b-2x-v6e-8",
+            "qwen3-8b-v6e-8",
+            "qwen3-8b-2x-v6e-8",
+            "qwen3-14b-v6e-8",
+            "qwen3-14b-2x-v6e-8",
+            "qwen3-32b-v6e-16",
+            "qwen3-32b-2x-v6e-16",
         },
     )
     for spec in safetensors_dag.TEST_SPECS:
@@ -1442,14 +1458,21 @@ class SafetensorsUtilTest(unittest.TestCase):
         s for s in safetensors_dag.TEST_SPECS if s.model_name == "gemma2-2b"
     )
     self.assertEqual(gemma.weight_dtype, "bfloat16")
-    # Every phase-1 spec converts lazily, without setup, and trains
+    # Only gemma3-4b replaces the lazy conversion and installs PyTorch
     for spec in safetensors_dag.TEST_SPECS:
+      is_gemma3 = spec.model_name == "gemma3-4b"
       self.assertEqual(
           spec.extra_to_maxtext_flags,
-          ("--lazy_load_tensors=True",),
+          safetensors_dag.GEMMA3_TO_MAXTEXT_FLAGS
+          if is_gemma3
+          else ("--lazy_load_tensors=True",),
           msg=spec.group_id,
       )
-      self.assertEqual(spec.to_maxtext_setup_cmds, (), msg=spec.group_id)
+      self.assertEqual(
+          spec.to_maxtext_setup_cmds,
+          (safetensors_dag.INSTALL_TORCH_CPU_CMD,) if is_gemma3 else (),
+          msg=spec.group_id,
+      )
       self.assertFalse(spec.skip_training, msg=spec.group_id)
 
     # Build TaskGroups covering:
