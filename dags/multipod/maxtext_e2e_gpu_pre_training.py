@@ -172,6 +172,7 @@ with models.DAG(
       training_cmd = (
           *GPU_ENV_CMDS,
           "export M_ENABLE_GOODPUT_RECORDING=true",
+          "export M_MONITOR_GOODPUT=false",
           "export M_ENABLE_CHECKPOINT_CLOUD_LOGGER=true",
           f"export M_GOODPUT_JOB_NAME={goodput_job_name}",
           cleanup_cmd,
