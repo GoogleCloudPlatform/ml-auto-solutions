@@ -15,9 +15,9 @@
 """MaxText E2E TPU safetensors_dynamic vs. to_maxtext Checkpoint Comparison DAG.
 
 Supports two execution modes (`run_mode`) across configurable models and
-one- and two-slice TPU v6e topologies (`v6e-8`, `v6e-64`). In prod the DAG
-runs once a day: `compare` on Saturday and `e2e_only` on the other days. A
-manual run can set `run_mode` itself.
+one- and two-slice TPU v6e topologies (`v6e-8`, `v6e-16`, `v6e-64`). In prod
+the DAG runs once a day: `compare` on Saturday and `e2e_only` on the other
+days. A manual run can set `run_mode` itself.
 1. `e2e_only` mode:
    - Standalone `safetensors_dynamic` loading (`source_checkpoint_layout=
      safetensors_dynamic`) with 2 pre-training steps on C4 (`to-mt` and
@@ -621,6 +621,18 @@ def create_safetensors_comparison_task_group(
   return model_group
 
 
+# The `google/gemma-3-4b-it` checkpoint keeps tensor names that the lazy
+# `to_maxtext` loader does not find, so it is converted through `transformers`,
+# which needs PyTorch (not in the MaxText image).
+GEMMA3_TO_MAXTEXT_FLAGS = (
+    "--lazy_load_tensors=False",
+    "--eager_load_method=transformers",
+)
+INSTALL_TORCH_CPU_CMD = (
+    "python3 -m pip install -q torch "
+    "--index-url https://download.pytorch.org/whl/cpu"
+)
+
 # TODO(KevinYenky): Add qwen3-30b-a3b back (`v6e-16`, 1 and 2 slices,
 # `sparse_matmul=false`, 120 min) once slow safetensors read of checkpoints with
 # many small tensors fixed.
@@ -667,6 +679,87 @@ TEST_SPECS: tuple[SafetensorsComparisonSpec, ...] = (
         model_name="llama3.1-70b",
         hf_repo="meta-llama/Llama-3.1-70B",
         core_count=64,
+        num_slices=2,
+        weight_dtype="bfloat16",
+        extra_maxtext_flags=("dcn_data_parallelism=2",),
+        time_out_in_min=90,
+    ),
+    SafetensorsComparisonSpec(
+        model_name="gemma3-4b",
+        hf_repo="google/gemma-3-4b-it",
+        core_count=8,
+        num_slices=1,
+        weight_dtype="bfloat16",
+        extra_to_maxtext_flags=GEMMA3_TO_MAXTEXT_FLAGS,
+        to_maxtext_setup_cmds=(INSTALL_TORCH_CPU_CMD,),
+    ),
+    SafetensorsComparisonSpec(
+        model_name="gemma3-4b",
+        hf_repo="google/gemma-3-4b-it",
+        core_count=8,
+        num_slices=2,
+        weight_dtype="bfloat16",
+        extra_to_maxtext_flags=GEMMA3_TO_MAXTEXT_FLAGS,
+        to_maxtext_setup_cmds=(INSTALL_TORCH_CPU_CMD,),
+        extra_maxtext_flags=("dcn_data_parallelism=2",),
+    ),
+    SafetensorsComparisonSpec(
+        model_name="llama3.1-8b",
+        hf_repo="meta-llama/Llama-3.1-8B",
+        core_count=8,
+        num_slices=1,
+        weight_dtype="bfloat16",
+    ),
+    SafetensorsComparisonSpec(
+        model_name="llama3.1-8b",
+        hf_repo="meta-llama/Llama-3.1-8B",
+        core_count=8,
+        num_slices=2,
+        weight_dtype="bfloat16",
+        extra_maxtext_flags=("dcn_data_parallelism=2",),
+    ),
+    SafetensorsComparisonSpec(
+        model_name="qwen3-8b",
+        hf_repo="Qwen/Qwen3-8B",
+        core_count=8,
+        num_slices=1,
+        weight_dtype="bfloat16",
+    ),
+    SafetensorsComparisonSpec(
+        model_name="qwen3-8b",
+        hf_repo="Qwen/Qwen3-8B",
+        core_count=8,
+        num_slices=2,
+        weight_dtype="bfloat16",
+        extra_maxtext_flags=("dcn_data_parallelism=2",),
+    ),
+    SafetensorsComparisonSpec(
+        model_name="qwen3-14b",
+        hf_repo="Qwen/Qwen3-14B",
+        core_count=8,
+        num_slices=1,
+        weight_dtype="bfloat16",
+    ),
+    SafetensorsComparisonSpec(
+        model_name="qwen3-14b",
+        hf_repo="Qwen/Qwen3-14B",
+        core_count=8,
+        num_slices=2,
+        weight_dtype="bfloat16",
+        extra_maxtext_flags=("dcn_data_parallelism=2",),
+    ),
+    SafetensorsComparisonSpec(
+        model_name="qwen3-32b",
+        hf_repo="Qwen/Qwen3-32B",
+        core_count=16,
+        num_slices=1,
+        weight_dtype="bfloat16",
+        time_out_in_min=90,
+    ),
+    SafetensorsComparisonSpec(
+        model_name="qwen3-32b",
+        hf_repo="Qwen/Qwen3-32B",
+        core_count=16,
         num_slices=2,
         weight_dtype="bfloat16",
         extra_maxtext_flags=("dcn_data_parallelism=2",),
