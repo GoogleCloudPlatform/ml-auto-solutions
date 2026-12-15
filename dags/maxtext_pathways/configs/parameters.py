@@ -85,7 +85,7 @@ PARAMETERS = {
     "server_image": Param(
         # Reference to:
         # https://g3doc.corp.google.com/cloud/tpu/g3doc/fas/pathways-on-cloud/index.md?cl=head
-        "us-docker.pkg.dev/cloud-tpu-v2-images/pathways/server:latest",
+        "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:latest",
         type="string",
         title="Server Image",
         description="Server image for pathways.",
@@ -93,7 +93,7 @@ PARAMETERS = {
     "proxy_image": Param(
         # Reference to:
         # https://g3doc.corp.google.com/cloud/tpu/g3doc/fas/pathways-on-cloud/index.md?cl=head
-        "us-docker.pkg.dev/cloud-tpu-v2-images/pathways/proxy_server:latest",
+        "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server:latest",
         type="string",
         title="Proxy Image",
         description="Proxy image for pathways.",
