@@ -144,6 +144,64 @@ with models.DAG(
           },
           "to_huggingface": "bash tests/end_to_end/cpu/llama3.1/8b/test_llama3.1_8b_to_hf.sh",
       },
+      "gemma3-4b": {
+          "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_64_CLUSTER,
+          "training": {
+              "command": "bash tests/end_to_end/gpu/gemma3/4b/test_gemma3.sh",
+              "maxtext_ckpt_path": "gs://runner-maxtext-logs/gemma3-4b/train/{run_name}/checkpoints/1/items",
+          },
+          "to_huggingface": "bash tests/end_to_end/cpu/gemma3/4b/test_gemma3_to_hf.sh",
+      },
+      "gemma4-26b": {
+          "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_64_CLUSTER,
+          # Starts from the pretrained checkpoint, which Stage 1 converts in
+          # the gemma4-26b-pt group, under <run name>-pt.
+          "checkpoint_suffix": "-pt",
+          "training": {
+              "command": "bash tests/end_to_end/gpu/gemma4/26b/test_gemma4.sh",
+              "maxtext_ckpt_path": "gs://runner-maxtext-logs/gemma4-26b/train/{run_name}/checkpoints/1/items",
+          },
+          # Bundles the tokenizer of the pretrained checkpoint.
+          "to_huggingface": "HF_GOLDEN_MODEL=google/gemma-4-26b-a4b bash tests/end_to_end/cpu/gemma4/26b/test_gemma4_to_hf.sh",
+          # use_multimodal=false, scan_layers=true: the script trains scanned.
+          "to_hf_flags": "false true",
+      },
+      "llama3_1-70b": {
+          "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_128_CLUSTER,
+          # Decode, training and decode took 46 minutes on two nodes.
+          "time_out_in_min": 90,
+          "training": {
+              "command": "bash tests/end_to_end/gpu/llama3.1/70b/test_llama3.1_70b.sh",
+              "maxtext_ckpt_path": "gs://runner-maxtext-logs/llama3.1-70b/train/{run_name}/checkpoints/1/items",
+          },
+          "to_huggingface": "bash tests/end_to_end/cpu/llama3.1/70b/test_llama3.1_70b_to_hf.sh",
+      },
+      "qwen3-30b": {
+          "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_128_CLUSTER,
+          "training": {
+              "command": "bash tests/end_to_end/gpu/qwen3/30b/test_qwen3.sh",
+              "maxtext_ckpt_path": "gs://runner-maxtext-logs/qwen3-30b-a3b-base/train/{run_name}/checkpoints/1/items",
+          },
+          "to_huggingface": "bash tests/end_to_end/cpu/qwen3/30b/test_qwen3_to_hf.sh",
+          "to_hf_flags": "true",
+      },
+      "qwen3-4b": {
+          "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_64_CLUSTER,
+          "training": {
+              "command": "bash tests/end_to_end/gpu/qwen3/4b/test_qwen3.sh",
+              "maxtext_ckpt_path": "gs://runner-maxtext-logs/qwen3-4b/train/{run_name}/checkpoints/1/items",
+          },
+          "to_huggingface": "bash tests/end_to_end/cpu/qwen3/4b/test_qwen3_to_hf.sh",
+          "to_hf_flags": "true",
+      },
+      "gpt-oss-20b": {
+          "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_64_CLUSTER,
+          "training": {
+              "command": "bash tests/end_to_end/gpu/gpt_oss/20b/test_gpt_oss.sh",
+              "maxtext_ckpt_path": "gs://runner-maxtext-logs/gpt-oss-20b/train/{run_name}/checkpoints/1/items",
+          },
+          "to_huggingface": "bash tests/end_to_end/cpu/gpt_oss/20b/test_gpt_oss_to_hf.sh",
+      },
   }
   # pylint: enable=line-too-long
 
@@ -152,9 +210,13 @@ with models.DAG(
       run_name = (
           "{{ params.run_name if params.run_name else 'pre-' ~ ts_nodash }}"
       )
+      # Stage 1 converts the checkpoint in group <model><suffix>, under run
+      # name <run name><suffix>, which also names the training run.
+      checkpoint_suffix = test_config.get("checkpoint_suffix", "")
+      checkpoint_run_name = run_name + checkpoint_suffix
       # maxtext_e2e_tpu_pre_training trains under train/<run_name>, so train
       # and convert to HF under a GPU-specific name.
-      gpu_run_name = f"gpu-{run_name}"
+      gpu_run_name = f"gpu-{checkpoint_run_name}"
       goodput_job_name = f"{model}-gpu-pre-{run_name}"
 
       model_path = test_config["training"]["maxtext_ckpt_path"].format(
@@ -177,7 +239,7 @@ with models.DAG(
           f"export M_GOODPUT_JOB_NAME={goodput_job_name}",
           cleanup_cmd,
           # Arguments: the Stage 1 run name to read, the run name to train in.
-          f"{training_script} {run_name} {gpu_run_name}",
+          f"{training_script} {checkpoint_run_name} {gpu_run_name}",
       )
       training_task = gke_config.get_maxtext_end_to_end_gpu_gke_test_config(
           time_out_in_min=test_config.get("time_out_in_min", 60),
@@ -228,7 +290,7 @@ with models.DAG(
       wait_for_conversion = ExternalTaskSensorWithBypass(
           task_id="wait_for_conversion",
           external_dag_id="maxtext_e2e_checkpoint_conversion",
-          external_task_group_id=model,
+          external_task_group_id=model + checkpoint_suffix,
           mode="reschedule",
           poke_interval=60,
           timeout=10800,

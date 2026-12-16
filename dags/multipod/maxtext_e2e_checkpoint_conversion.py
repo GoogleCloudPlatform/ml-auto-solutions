@@ -59,6 +59,17 @@ def gpu_pre_training_enabled() -> bool:
   return _get_test_scope() in ("all", "gpu-pre-training")
 
 
+@task.short_circuit
+def pre_training_enabled() -> bool:
+  """Skips pre-training-only conversions unless pre-training will run."""
+  return _get_test_scope() in (
+      "all",
+      "tpu",
+      "tpu-pre-training",
+      "gpu-pre-training",
+  )
+
+
 with models.DAG(
     dag_id="maxtext_e2e_checkpoint_conversion",
     schedule=None,
@@ -112,6 +123,16 @@ with models.DAG(
           "to_maxtext": "bash tests/end_to_end/cpu/gemma4/26b/test_gemma4_to_mt.sh",
           "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_64_CLUSTER,
       },
+      # The pre-training tests decode the raw prompt "I love to", for which
+      # the instruction-tuned checkpoint prints text like "be part of of a de
+      # facto- own", so they start from the pretrained checkpoint, converted
+      # under <run name>-pt.
+      "gemma4-26b-pt": {
+          "to_maxtext": "HF_GOLDEN_MODEL=google/gemma-4-26b-a4b bash tests/end_to_end/cpu/gemma4/26b/test_gemma4_to_mt.sh",
+          "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_64_CLUSTER,
+          "checkpoint_suffix": "-pt",
+          "pre_training_only": True,
+      },
       "llama3_1-70b": {
           "to_maxtext": "bash tests/end_to_end/cpu/llama3.1/70b/test_llama3.1_70b_to_mt.sh",
           "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_128_CLUSTER,
@@ -153,9 +174,11 @@ with models.DAG(
       )
 
       to_maxtext_cmd = config["to_maxtext"]
+      # The run name the checkpoints are saved under: <run name><suffix>.
+      checkpoint_run_name = run_name + config.get("checkpoint_suffix", "")
       convert_to_maxtext_cmd = (
           'export HF_HOME="/mnt/shm/hf_cache"',
-          f"{to_maxtext_cmd} {run_name}",
+          f"{to_maxtext_cmd} {checkpoint_run_name}",
       )
 
       convert_to_maxtext_task = (
@@ -181,5 +204,10 @@ with models.DAG(
       elif config.get("gpu_pre_training_only"):
         chain(
             gpu_pre_training_enabled(),
+            convert_to_maxtext_task,
+        )
+      elif config.get("pre_training_only"):
+        chain(
+            pre_training_enabled(),
             convert_to_maxtext_task,
         )
