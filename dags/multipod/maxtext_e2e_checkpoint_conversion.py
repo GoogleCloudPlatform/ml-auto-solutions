@@ -122,6 +122,9 @@ with models.DAG(
       "gemma4-26b": {
           "to_maxtext": "bash tests/end_to_end/cpu/gemma4/26b/test_gemma4_to_mt.sh",
           "cpu_cluster": GkeClusters.CPU_N2_HIGHMEM_64_CLUSTER,
+          # The instruction-tuned checkpoint (the script's default), for the
+          # SFT and RL tests, which decode with its chat template.
+          "post_training_only": True,
       },
       # The pre-training tests decode the raw prompt "I love to", for which
       # the instruction-tuned checkpoint prints text like "be part of of a de
