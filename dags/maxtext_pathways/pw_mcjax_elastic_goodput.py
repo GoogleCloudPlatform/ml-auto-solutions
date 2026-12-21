@@ -341,6 +341,18 @@ def create_elastic_goodput_dag(
         image_full_url=fetched_params["runner"],
     )
 
+    wait_for_workload_start = gke.wait_for_workload_start.override(
+        task_id="wait_for_workload_start",
+        timeout=3600,
+    )(
+        workload_id=calculated_params["workload_id"],
+        project_id=fetched_params["project"],
+        region=calculated_params["region"],
+        cluster_name=fetched_params["cluster_name"],
+        use_pathways=False,
+        workload_kind=gke.WorkloadKind.JOBSET,
+    )
+
     if slice_efficiency:
       interruption_task = worker_pod_interruption_with_se(
           project_id=fetched_params["project"],
@@ -412,6 +424,7 @@ def create_elastic_goodput_dag(
         calculated_params,
         generated_cmds,
         start_recipe,
+        wait_for_workload_start,
         interruption_task,
         wait_for_workload_complete,
         workload_goodput,
