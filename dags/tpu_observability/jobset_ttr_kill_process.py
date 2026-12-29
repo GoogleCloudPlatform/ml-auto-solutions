@@ -115,7 +115,7 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
         "tpu-observability",
         "kill-main-process",
         "TPU",
-        "v6e-16",
+        "v6e-8",
     ],
     description=(
         "This DAG tests the use of killing the main process inside a jobset "

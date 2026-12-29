@@ -61,7 +61,7 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
         "tpu-observability",
         "node-pool-resize",
         "TPU",
-        "v6e-16",
+        "v6e-8",
     ],
     description=(
         "This DAG tests the JobSet time-to-recover metric by triggering a "

@@ -137,7 +137,7 @@ class Workload:
           end = time.time()
 
           if jax.process_index() == 0:
-              print(f"Total time: {end - start:.2f} seconds (on full v6e-16)")
+              print(f"Total time: {end - start:.2f} seconds (on full v6e-8)")
           ' &&
           echo "Workload finished, sleeping now..." &&
           sleep 10000

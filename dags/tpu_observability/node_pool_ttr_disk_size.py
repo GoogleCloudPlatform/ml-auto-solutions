@@ -54,7 +54,7 @@ with models.DAG(
         "tpu-observability",
         "node-pool-ttr-disk-size",
         "TPU",
-        "v6e-16",
+        "v6e-8",
     ],
     description=(
         "This DAG verifies the GKE node pool's Times To Recover(TTR) metrics "

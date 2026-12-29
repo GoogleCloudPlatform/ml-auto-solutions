@@ -274,7 +274,7 @@ with models.DAG(
     default_args={"retries": 0},
     schedule=SCHEDULE if composer_env.is_prod_env() else None,
     catchup=False,
-    tags=["gke", "tpu-observability", "tpu-info", "TPU", "v6e-16"],
+    tags=["gke", "tpu-observability", "tpu-info", "TPU", "v6e-8"],
     description=(
         "Validates TPU metric consistency between tpu-info CLI and Cloud "
         "Monitoring API across dynamically provisioned GKE node pools."

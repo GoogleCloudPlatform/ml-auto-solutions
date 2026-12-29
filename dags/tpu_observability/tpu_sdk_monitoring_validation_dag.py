@@ -120,7 +120,7 @@ with models.DAG(
         "jobset",
         "tpu-observability",
         "TPU",
-        "v6e-16",
+        "v6e-8",
         "tpu-monitoring-sdk",
     ],
     description=(

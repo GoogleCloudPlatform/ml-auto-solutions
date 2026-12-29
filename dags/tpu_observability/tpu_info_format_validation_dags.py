@@ -356,7 +356,7 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
     schedule=SCHEDULE if composer_env.is_prod_env() else None,
     dagrun_timeout=DAGRUN_TIMEOUT,
     catchup=False,
-    tags=["gke", "tpu-observability", "tpu-info", "TPU", "v6e-16"],
+    tags=["gke", "tpu-observability", "tpu-info", "TPU", "v6e-8"],
     description=(
         "This DAG verifies the format of the tables in the tpu-info output "
         "using tpu-info CLI tool. It includes 4 tables: TPU Chips, TPU "

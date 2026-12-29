@@ -59,7 +59,7 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
         "tpu-observability",
         "delete_pod",
         "TPU",
-        "v6e-16",
+        "v6e-8",
     ],
     description=(
         "This DAG tests the JobSet time-to-recover metric by deleting a random "
