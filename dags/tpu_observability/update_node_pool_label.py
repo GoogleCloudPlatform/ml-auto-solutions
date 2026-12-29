@@ -52,7 +52,7 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
     schedule=SCHEDULE if composer_env.is_prod_env() else None,
     dagrun_timeout=DAGRUN_TIMEOUT,
     catchup=False,
-    tags=["gke", "tpu-observability", "node-pool-status", "TPU", "v6e-16"],
+    tags=["gke", "tpu-observability", "node-pool-status", "TPU", "v6e-8"],
     description=(
         "This DAG tests whether the status of a GKE node pool changes as "
         "expected after its labels are updated, triggering reconciliation."

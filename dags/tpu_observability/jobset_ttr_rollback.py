@@ -59,7 +59,7 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
         "tpu-observability",
         "rollback",
         "TPU",
-        "v6e-16",
+        "v6e-8",
     ],
     description=(
         "This DAG tests the use of a node-pool rollback to interrupt a "

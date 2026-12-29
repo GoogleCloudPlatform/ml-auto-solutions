@@ -68,27 +68,27 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
         "uptime",
         "tpu-observability",
         "TPU",
-        "v6e-16",
+        "v6e-8",
     ],
     description=(
         "This DAG tests the jobset uptime metric by deploying a workload on a "
-        "TPU v6e-16 node pool and verifying that "
+        "TPU v6e-8 node pool and verifying that "
         "the metric behaves as expected."
     ),
     doc_md="""
-      # JobSet Uptime Metric Test Using TPU v6e-16 Node Pool
+      # JobSet Uptime Metric Test Using TPU v6e-8 Node Pool
 
       ### Description
-      This DAG automates the process of creating a TPU v6e-16 node pool, launching
+      This DAG automates the process of creating a TPU v6e-8 node pool, launching
       a jobset, and monitoring the jobset uptime metric to ensure it behaves
       correctly. It also includes a negative test case to verify metric behavior
       over invalid time ranges. Finally, the DAG cleans up all created resources.
 
       ### Prerequisites
-      This test requires an existing GKE cluster with TPU v6e-16 quota.
+      This test requires an existing GKE cluster with TPU v6e-8 quota.
 
       ### Procedures
-      1. **Provisioning**: Creates a TPU v6e-16 node pool with a specified reservation.
+      1. **Provisioning**: Creates a TPU v6e-8 node pool with a specified reservation.
       2. **Deployment**: Applies a JobSet workload and waits for Pods to become active.
       3. **Metric Validation**: Polls the jobset uptime metric to confirm
          it behaves as expected.

@@ -91,7 +91,7 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
         "time-to-recover",
         "tpu-observability",
         "TPU",
-        "v6e-16",
+        "v6e-8",
     ],
     description=(
         "This DAG tests using a node drain to interrupt a jobset, then "

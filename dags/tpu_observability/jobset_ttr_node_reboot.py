@@ -61,7 +61,7 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
         "tpu-observability",
         "node_reboot",
         "TPU",
-        "v6e-16",
+        "v6e-8",
     ],
     description=(
         "Tests JobSet TTR metric by rebooting a random TPU node to trigger "
