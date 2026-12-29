@@ -19,11 +19,11 @@ maxtext_e2e_tests is the DAG that the MaxText GitHub workflows trigger:
 1. Stage 1 (maxtext_e2e_checkpoint_conversion):
    Converts Hugging Face checkpoints to MaxText format on CPU clusters.
 2. Stage 2:
-   Triggers maxtext_e2e_tpu_tests, which runs the TPU pre-training and
-   post-training suites (maxtext_e2e_tpu_pre_training and
-   maxtext_e2e_tpu_post_training), and maxtext_e2e_gpu_tests, which runs the
-   GPU pre-training suite (maxtext_e2e_gpu_pre_training), once checkpoints are
-   ready. The results show in these child DAGs, one per accelerator.
+   The trigger_training_dag task triggers maxtext_e2e_tpu_tests, which runs
+   the TPU pre-training and post-training suites (maxtext_e2e_tpu_pre_training
+   and maxtext_e2e_tpu_post_training), and maxtext_e2e_gpu_tests, which runs
+   the GPU pre-training suite (maxtext_e2e_gpu_pre_training), once checkpoints
+   are ready. The results show in these child DAGs, one per accelerator.
    The `test_scope` param selects which of the suites run, so the TPU and GPU
    image pipelines can each test their own images (`tpu` and
    `gpu-pre-training`), and manual runs can exercise a single suite without
@@ -37,8 +37,10 @@ import datetime
 import enum
 
 from airflow import models
+from airflow.api.common.trigger_dag import trigger_dag
 from airflow.decorators import task
-from airflow.models.baseoperator import chain
+from airflow.exceptions import DagRunAlreadyExists
+from airflow.models.baseoperator import BaseOperator, chain
 from airflow.models.param import Param
 from airflow.operators.empty import EmptyOperator
 from airflow.operators.python import get_current_context
@@ -118,22 +120,52 @@ def test_scope_enabled(required_scope: int) -> bool:
   return bool(_get_test_scope() & TestScope(required_scope))
 
 
-@task
-def select_child_dags(test_scope: str, run_id: str) -> list[dict[str, str]]:
-  """Returns the trigger kwargs of the child DAGs that `test_scope` selects.
+# The child DAGs of maxtext_e2e_tests, the suffix of their run IDs, and the
+# suites that select them.
+CHILD_DAGS = (
+    ("maxtext_e2e_tpu_tests", "tpu", TestScope.TPU),
+    ("maxtext_e2e_gpu_tests", "gpu", TestScope.GPU_PRE_TRAINING),
+)
 
-  Mapping one trigger over them leaves no skipped task in the parent. They go
-  through XCom, so they hold no secrets: the conf stays in the trigger.
+
+class TriggerTrainingDagOperator(BaseOperator):
+  """Triggers the child DAGs that `test_scope` selects, from a single task.
+
+  The parent then shows one task in the Airflow UI, which decides whether to
+  trigger the TPU child, the GPU child, or both, and leaves no skipped task.
+  The task log and the `triggered_dag_runs` XCom list the child DAG runs.
   """
-  scope = TestScope.from_string(test_scope)
-  return [
-      {"trigger_dag_id": dag_id, "trigger_run_id": f"{run_id}__{suffix}"}
-      for dag_id, suffix, required in (
-          ("maxtext_e2e_tpu_tests", "tpu", TestScope.TPU),
-          ("maxtext_e2e_gpu_tests", "gpu", TestScope.GPU_PRE_TRAINING),
-      )
-      if scope & required
-  ]
+
+  template_fields = ("test_scope", "conf")
+  template_fields_renderers = {"conf": "py"}
+  ui_color = TriggerDagRunOperator.ui_color
+
+  def __init__(self, *, test_scope: str, conf: dict, **kwargs):
+    super().__init__(**kwargs)
+    self.test_scope = test_scope
+    self.conf = conf
+
+  def execute(self, context):
+    scope = TestScope.from_string(self.test_scope)
+    triggered = {}
+    for dag_id, suffix, required in CHILD_DAGS:
+      if not scope & required:
+        continue
+      run_id = f"{context['run_id']}__{suffix}"
+      try:
+        trigger_dag(
+            dag_id=dag_id,
+            run_id=run_id,
+            conf=self.conf,
+            execution_date=context["logical_date"],
+            replace_microseconds=False,
+        )
+        self.log.info("Triggered %s (run %s)", dag_id, run_id)
+      except DagRunAlreadyExists:
+        # A retry must not fail on a child that an earlier try triggered.
+        self.log.info("%s already has run %s", dag_id, run_id)
+      triggered[dag_id] = run_id
+    context["ti"].xcom_push(key="triggered_dag_runs", value=triggered)
 
 
 def _e2e_params() -> dict[str, Param]:
@@ -249,19 +281,14 @@ with models.DAG(
 
   # The child DAGs get this run's params, and its logical date, so that their
   # Stage 2 DAGs find the checkpoints of this run's conversion. They report
-  # their own results, so the triggers don't wait for them.
-  child_dag_runs = select_child_dags(
-      test_scope="{{ params.test_scope }}", run_id="{{ run_id }}"
-  )
-  trigger_child_dags = TriggerDagRunOperator.partial(
-      task_id="trigger_child_dags",
-      execution_date="{{ logical_date }}",
+  # their own results, so the trigger doesn't wait for them.
+  trigger_training_dag = TriggerTrainingDagOperator(
+      task_id="trigger_training_dag",
+      test_scope="{{ params.test_scope }}",
       conf=_child_conf(
           ("tpu_pre_training", "tpu_post_training", "gpu_pre_training")
       ),
-      wait_for_completion=False,
-      map_index_template="{{ task.trigger_dag_id }}",
-  ).expand_kwargs(child_dag_runs)
+  )
 
   # Checkpoint conversion is never gated: every suite waits on its per-model
   # task groups through an ExternalTaskSensor and shares the converted
@@ -270,7 +297,7 @@ with models.DAG(
       validate_task,
       trigger_checkpoint_conversion,
   )
-  chain(validate_task, child_dag_runs, trigger_child_dags)
+  chain(validate_task, trigger_training_dag)
 
 
 with models.DAG(

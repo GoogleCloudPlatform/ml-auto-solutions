@@ -18,24 +18,28 @@ The tests import the DAG module inside the test methods: Composer parses every
 file under dags/, and can record a DAG under the file that imports it.
 """
 
+import datetime
 import unittest
 
 
 class MaxTextE2eTestsTest(unittest.TestCase):
 
-  def test_parent_triggers_one_child_dag_per_accelerator(self):
+  def test_parent_triggers_the_selected_child_dags_from_one_task(self):
     # pylint: disable=import-outside-toplevel
+    from unittest import mock
+
     from airflow.utils.log.secrets_masker import redact
     from dags.multipod import maxtext_e2e_tests
 
     parent = maxtext_e2e_tests.dag
+    # One task decides which child DAGs to trigger, so the Airflow UI shows a
+    # single entry for them.
     self.assertEqual(
         set(parent.task_ids),
         {
             "validate_git_trigger",
             "trigger_checkpoint_conversion",
-            "select_child_dags",
-            "trigger_child_dags",
+            "trigger_training_dag",
         },
     )
     params = {
@@ -51,32 +55,10 @@ class MaxTextE2eTestsTest(unittest.TestCase):
             "gpu_pre_training": "gpu-pre",
         },
     }
+    trigger = parent.get_task("trigger_training_dag")
+    self.assertEqual(trigger.test_scope, "{{ params.test_scope }}")
+    conf = trigger.render_template(trigger.conf, {"params": params})
     tpu_dag, gpu_dag = maxtext_e2e_tests.tpu_dag, maxtext_e2e_tests.gpu_dag
-    tpu = {"trigger_dag_id": tpu_dag.dag_id, "trigger_run_id": "run__tpu"}
-    gpu = {"trigger_dag_id": gpu_dag.dag_id, "trigger_run_id": "run__gpu"}
-    for test_scope, children in (
-        ("all", [tpu, gpu]),
-        ("tpu", [tpu]),
-        ("tpu-pre-training", [tpu]),
-        ("tpu-post-training", [tpu]),
-        ("gpu-pre-training", [gpu]),
-    ):
-      with self.subTest(test_scope=test_scope):
-        self.assertEqual(
-            maxtext_e2e_tests.select_child_dags.function(test_scope, "run"),
-            children,
-        )
-
-    trigger = parent.get_task("trigger_child_dags")
-    # The child's Stage 2 sensors look for this run's conversion by
-    # logical date.
-    self.assertEqual(
-        trigger.partial_kwargs["execution_date"], "{{ logical_date }}"
-    )
-    self.assertFalse(trigger.partial_kwargs["wait_for_completion"])
-    conf = trigger.render_template(
-        trigger.partial_kwargs["conf"], {"params": params}
-    )
     for child in (tpu_dag, gpu_dag):
       self.assertEqual(set(child.params), set(parent.params))
       self.assertEqual(set(conf), set(child.params))
@@ -87,13 +69,80 @@ class MaxTextE2eTestsTest(unittest.TestCase):
     # The GPU image pipeline passes only its own image.
     gpu_only = {**params, "docker_images": {"gpu_pre_training": "gpu-pre"}}
     self.assertEqual(
-        trigger.render_template(
-            trigger.partial_kwargs["conf"], {"params": gpu_only}
-        )["docker_images"],
+        trigger.render_template(trigger.conf, {"params": gpu_only})[
+            "docker_images"
+        ],
         {
             "tpu_pre_training": "",
             "tpu_post_training": "",
             "gpu_pre_training": "gpu-pre",
+        },
+    )
+
+    tpu = (tpu_dag.dag_id, "run__tpu")
+    gpu = (gpu_dag.dag_id, "run__gpu")
+    logical_date = datetime.datetime(2026, 12, 29, tzinfo=datetime.timezone.utc)
+    for test_scope, children in (
+        ("all", [tpu, gpu]),
+        ("tpu", [tpu]),
+        ("tpu-pre-training", [tpu]),
+        ("tpu-post-training", [tpu]),
+        ("gpu-pre-training", [gpu]),
+    ):
+      with self.subTest(test_scope=test_scope):
+        op = maxtext_e2e_tests.TriggerTrainingDagOperator(
+            task_id="trigger", test_scope=test_scope, conf=conf
+        )
+        ti = mock.Mock()
+        with mock.patch.object(maxtext_e2e_tests, "trigger_dag") as trigger_dag:
+          op.execute({"run_id": "run", "logical_date": logical_date, "ti": ti})
+        # Each child gets this run's logical date, so that its Stage 2 DAGs
+        # find the checkpoints of this run's conversion.
+        self.assertEqual(
+            trigger_dag.call_args_list,
+            [
+                mock.call(
+                    dag_id=dag_id,
+                    run_id=run_id,
+                    conf=conf,
+                    execution_date=logical_date,
+                    replace_microseconds=False,
+                )
+                for dag_id, run_id in children
+            ],
+        )
+        ti.xcom_push.assert_called_once_with(
+            key="triggered_dag_runs", value=dict(children)
+        )
+
+  def test_a_retry_does_not_fail_on_an_already_triggered_child(self):
+    # pylint: disable=import-outside-toplevel
+    from unittest import mock
+
+    from airflow.exceptions import DagRunAlreadyExists
+    from dags.multipod import maxtext_e2e_tests
+
+    logical_date = datetime.datetime(2026, 12, 29, tzinfo=datetime.timezone.utc)
+    op = maxtext_e2e_tests.TriggerTrainingDagOperator(
+        task_id="trigger", test_scope="all", conf={}
+    )
+    ti = mock.Mock()
+    # An earlier try triggered the TPU child before it failed.
+    already_triggered = DagRunAlreadyExists(
+        dag_run=mock.Mock(dag_id="maxtext_e2e_tpu_tests"),
+        execution_date=logical_date,
+        run_id="run__tpu",
+    )
+    with mock.patch.object(
+        maxtext_e2e_tests, "trigger_dag", side_effect=[already_triggered, None]
+    ) as trigger_dag:
+      op.execute({"run_id": "run", "logical_date": logical_date, "ti": ti})
+    self.assertEqual(trigger_dag.call_count, 2)
+    ti.xcom_push.assert_called_once_with(
+        key="triggered_dag_runs",
+        value={
+            "maxtext_e2e_tpu_tests": "run__tpu",
+            "maxtext_e2e_gpu_tests": "run__gpu",
         },
     )
 
