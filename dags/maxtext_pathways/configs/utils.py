@@ -233,50 +233,81 @@ def check_gcp_logs_exist(
 # TODO(cienet): remove pod detection logic (caller must specify it)
 @task
 def interrupt_worker_pod(
-    workload_id: str, cluster_name: str, region: str, project_id: str
+    workload_id: str,
+    cluster_name: str,
+    region: str,
+    project_id: str,
+    target_slice_index: int = 0,
 ) -> str:
-  """
-  Authenticates with the GKE cluster and sends SIGILL to worker pod 0-1.
-  """
+  """Authenticates with GKE and deletes all worker pods in the target slice."""
   with tempfile.NamedTemporaryFile() as temp_config_file:
     env = _get_kubeconfig_env(
         project_id, region, cluster_name, kubeconfig_path=temp_config_file.name
     )
 
-    target_worker_index = "0-1"
-    # container_name = "pathways-worker"
-    pod_prefix = f"{workload_id}-worker-{target_worker_index}-"
     pods = _list_workload_pods_kubectl(workload_id, env=env)
-
     if not pods:
       raise AirflowException(
           f"No pods found for workload selector: {workload_id}"
       )
 
-    target_pod_name = None
+    pod_prefix = f"{workload_id}-worker-{target_slice_index}-"
+    target_pods = []
     for pod in pods:
       phase = pod.get("status", {}).get("phase")
       if phase in ("Failed", "Unknown"):
         raise AirflowFailException(f"Bad pod phase: {phase}")
 
-      pod_name = pod.get("metadata", {}).get("name", "")
-      if pod_name.startswith(pod_prefix):
-        target_pod_name = pod_name
-        break
+      metadata = pod.get("metadata", {})
+      pod_name = metadata.get("name", "")
+      if (
+          pod_name.startswith(pod_prefix)
+          and phase == "Running"
+          and not metadata.get("deletionTimestamp")
+      ):
+        target_pods.append(pod_name)
 
-    if not target_pod_name:
-      raise AirflowFailException(f"No pod found matching prefix: {pod_prefix}")
+    if not target_pods:
+      raise AirflowFailException(
+          f"No active worker pods found matching prefix: {pod_prefix}"
+      )
 
-    logging.info(f"Found target pod: {target_pod_name}")
+    logging.info(
+        "Deleting %d worker pod(s) in slice %d: %s",
+        len(target_pods),
+        target_slice_index,
+        target_pods,
+    )
 
-    cmd = f"kubectl exec -it {target_pod_name} -n default -- /bin/sh -c 'kill -s SIGILL 1'"
+    # Record timestamp BEFORE kubectl delete so downstream check_logs_stream
+    # (--since-time) does not miss "Elastic attempt" emitted while kubectl
+    # waits for the pods to finish terminating.
+    interrupt_time = datetime.now(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
 
-    try:
-      subprocess_utils.run_exec(cmd, env=env)
-    except subprocess_utils.ProcessKilledException:
-      logging.info("Process was terminated with SIGKILL")
+    pods_arg = " ".join(target_pods)
+    cmd = (
+        f"kubectl delete pod {pods_arg} -n default "
+        "--grace-period=1 --ignore-not-found=true --timeout=180s -o name"
+    )
+    output = subprocess_utils.run_exec(cmd, env=env)
+    output_lines = {line.strip() for line in output.splitlines()}
+    deleted_pods = [pod for pod in target_pods if f"pod/{pod}" in output_lines]
+    if not deleted_pods:
+      raise AirflowException(
+          f"No worker pods were deleted in slice {target_slice_index}; "
+          f"all selected pods may have already disappeared: {target_pods}"
+      )
+    logging.info(
+        "Deleted %d/%d worker pod(s) in slice %d: %s",
+        len(deleted_pods),
+        len(target_pods),
+        target_slice_index,
+        deleted_pods,
+    )
 
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return interrupt_time
 
 
 # TODO(cienet): timeout might have conflict with steam
