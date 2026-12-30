@@ -29,12 +29,15 @@ maxtext_e2e_tests is the DAG that the MaxText GitHub workflows trigger:
    `gpu-pre-training`), and manual runs can exercise a single suite without
    burning TPU or GPU capacity on the others.
 3. Callbacks & Reporting:
-   The child DAGs fire GitHub repository_dispatch events upon stage completion
-   for automated CI. The post-training callback also sends the digests of the
-   Pathways server images that the workloads ran.
+   The results stay in Airflow, and the MaxText GitHub workflows read them
+   through the Airflow REST API. Only a run given a `github_token` also fires
+   GitHub repository_dispatch events upon stage completion; the post-training
+   callback also sends the digests of the Pathways server images that the
+   workloads ran.
 """
 import datetime
 import enum
+import logging
 
 from airflow import models
 from airflow.api.common.trigger_dag import trigger_dag
@@ -120,6 +123,27 @@ def test_scope_enabled(required_scope: int) -> bool:
   return bool(_get_test_scope() & TestScope(required_scope))
 
 
+@task
+def fire_github_callback(
+    repo: str, token: str, client_payload: dict[str, str]
+) -> None:
+  """Fires the GitHub repository_dispatch callback if the run has a token.
+
+  As in trellis_multi_host_rl_e2e, the callback is opt-in: callers that poll
+  the Airflow REST API for the results don't send a token, so for them this
+  task only logs.
+  """
+  if not token:
+    logging.info(
+        "Skipping GitHub callback: the run has no github_token (callers poll"
+        " the Airflow REST API)."
+    )
+    return
+  trigger_github_repository_dispatch.function(
+      repo=repo, token=token, client_payload=client_payload
+  )
+
+
 # The child DAGs of maxtext_e2e_tests, the suffix of their run IDs, and the
 # suites that select them.
 CHILD_DAGS = (
@@ -188,9 +212,12 @@ def _e2e_params() -> dict[str, Param]:
           description="GitHub repository in owner/repo format",
       ),
       "github_token": Param(
+          default="",
           type="string",
           description=(
-              "GitHub PAT used to fire the repository_dispatch callback"
+              "Optional GitHub token used to fire the repository_dispatch"
+              " callback. Leave it empty when polling the Airflow REST API:"
+              " dag_run.conf is visible to anyone who can read DAG runs."
           ),
       ),
       "test_scope": Param(
@@ -259,7 +286,6 @@ with models.DAG(
 ) as dag:
   validate_task = validate_git_trigger(
       repo="{{ params.github_repo }}",
-      token="{{ params.github_token }}",
       run_id="{{ params.github_run_id }}",
       commit_sha="{{ params.commit_sha }}",
   )
@@ -336,7 +362,7 @@ with models.DAG(
       poke_interval=600,  # check every 10 minutes for child DAG completion
   )
 
-  github_callback_pre_training = trigger_github_repository_dispatch.override(
+  github_callback_pre_training = fire_github_callback.override(
       task_id="fire_github_callback_pre_training",
       trigger_rule=TriggerRule.NONE_SKIPPED,
   )(
@@ -362,7 +388,7 @@ with models.DAG(
       run_name=shared_run_name, post_training_run_id=POST_TRAINING_RUN_ID
   )
 
-  github_callback_post_training = trigger_github_repository_dispatch.override(
+  github_callback_post_training = fire_github_callback.override(
       task_id="fire_github_callback_post_training",
       trigger_rule=TriggerRule.NONE_SKIPPED,
   )(
@@ -430,26 +456,24 @@ with models.DAG(
       poke_interval=600,  # check every 10 minutes for child DAG completion
   )
 
-  github_callback_gpu_pre_training = (
-      trigger_github_repository_dispatch.override(
-          task_id="fire_github_callback_gpu_pre_training",
-          trigger_rule=TriggerRule.NONE_SKIPPED,
-      )(
-          repo="{{ params.github_repo }}",
-          token="{{ params.github_token }}",
-          client_payload={
-              "state": (
-                  "{{ dag_run.get_task_instance("
-                  "'trigger_gpu_pre_training').state }}"
-              ),
-              "dag_id": "{{ dag.dag_id }}",
-              "dag_run_id": "{{ run_id }}",
-              "sha": "{{ params.commit_sha }}",
-              "github_run_id": "{{ params.github_run_id }}",
-              "test_type": "gpu_pre_training",
-              "docker_image": GPU_PRE_TRAINING_DOCKER_IMAGE,
-          },
-      )
+  github_callback_gpu_pre_training = fire_github_callback.override(
+      task_id="fire_github_callback_gpu_pre_training",
+      trigger_rule=TriggerRule.NONE_SKIPPED,
+  )(
+      repo="{{ params.github_repo }}",
+      token="{{ params.github_token }}",
+      client_payload={
+          "state": (
+              "{{ dag_run.get_task_instance("
+              "'trigger_gpu_pre_training').state }}"
+          ),
+          "dag_id": "{{ dag.dag_id }}",
+          "dag_run_id": "{{ run_id }}",
+          "sha": "{{ params.commit_sha }}",
+          "github_run_id": "{{ params.github_run_id }}",
+          "test_type": "gpu_pre_training",
+          "docker_image": GPU_PRE_TRAINING_DOCKER_IMAGE,
+      },
   )
 
   chain(trigger_gpu_pre_training, github_callback_gpu_pre_training)

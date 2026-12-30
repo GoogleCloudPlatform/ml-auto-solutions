@@ -34,10 +34,10 @@ class GithubTest(unittest.TestCase):
             "github_token": "secret_token",
         },
     }
-    # Should not raise exception
+    # Should not raise exception: callers that poll the Airflow REST API don't
+    # send a GitHub token.
     github.validate_git_trigger.function(
         repo="owner/repo",
-        token="secret_token",
         run_id="12345",
         commit_sha="abc1234",
     )
@@ -50,7 +50,6 @@ class GithubTest(unittest.TestCase):
     with self.assertRaises(AirflowFailException):
       github.validate_git_trigger.function(
           repo="owner/repo",
-          token="secret_token",
           run_id="12345",
           commit_sha="abc1234",
       )
@@ -63,7 +62,6 @@ class GithubTest(unittest.TestCase):
     with self.assertRaises(AirflowFailException):
       github.validate_git_trigger.function(
           repo="",
-          token="secret_token",
           run_id="12345",
           commit_sha="abc1234",
       )

@@ -196,6 +196,31 @@ class MaxTextE2eTestsTest(unittest.TestCase):
         self.assertEqual(task.trigger_rule, "all_success")
         self.assertIn(task, dag.leaves)
 
+  def test_the_github_callback_fires_only_when_the_run_has_a_token(self):
+    # pylint: disable=import-outside-toplevel
+    from unittest import mock
+
+    from dags.multipod import maxtext_e2e_tests
+
+    # Callers that poll the Airflow REST API don't send a token.
+    self.assertEqual(
+        maxtext_e2e_tests.dag.params.get_param("github_token").value, ""
+    )
+    payload = {"state": "success", "docker_image": "image:tag"}
+    with mock.patch.object(
+        maxtext_e2e_tests.trigger_github_repository_dispatch, "function"
+    ) as dispatch:
+      maxtext_e2e_tests.fire_github_callback.function(
+          repo="owner/repo", token="", client_payload=payload
+      )
+      dispatch.assert_not_called()
+      maxtext_e2e_tests.fire_github_callback.function(
+          repo="owner/repo", token="fake-token", client_payload=payload
+      )
+    dispatch.assert_called_once_with(
+        repo="owner/repo", token="fake-token", client_payload=payload
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

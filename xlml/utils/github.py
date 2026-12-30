@@ -25,17 +25,17 @@ from airflow.operators.python import get_current_context
 @task
 def validate_git_trigger(
     repo: str | None = None,
-    token: str | None = None,
     run_id: str | None = None,
     commit_sha: str | None = None,
 ) -> None:
   """Validates that the DAG run was externally triggered with required params.
 
   Enforces external trigger check and ensures required GitHub parameters exist.
+  No GitHub token is required: callers that poll the Airflow REST API for the
+  results never send one.
 
   Args:
     repo: Target GitHub repository in owner/repo format.
-    token: GitHub PAT used to fire the repository_dispatch callback.
     run_id: GitHub Actions run ID of the originating workflow.
     commit_sha: Commit SHA being tested.
   """
@@ -47,9 +47,9 @@ def validate_git_trigger(
         "This DAG should not be run manually from the Airflow UI."
     )
 
-  if not repo or not token or not run_id or not commit_sha:
+  if not repo or not run_id or not commit_sha:
     raise AirflowFailException(
-        "Missing required GitHub parameters (repo, token, run_id, commit_sha)."
+        "Missing required GitHub parameters (repo, run_id, commit_sha)."
     )
 
 
