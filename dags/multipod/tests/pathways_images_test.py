@@ -167,8 +167,6 @@ class RecordPathwaysImagesTest(unittest.TestCase):
     self.assertEqual(
         sorted(record["images"]), sorted(pathways_images.PATHWAYS_CONTAINERS)
     )
-    # Lists the pods of the whole JobSet, so the worker pods too.
-    self.assertEqual(list_pods.call_args.kwargs["use_pathways"], False)
     self.assertEqual(
         list_pods.call_args.kwargs["workload_kind"], gke.WorkloadKind.JOBSET
     )

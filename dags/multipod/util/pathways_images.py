@@ -69,10 +69,9 @@ SUMMARY_OBJECT = "e2e_runs/{run_name}/pathways_images.json"
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
-# Reads the pods again while a Pathways container hasn't reported its image.
-# `wait_for_workload_start` only waits for the head pod of a Pathways workload,
-# and the worker pods can start minutes later, when the cluster has to add TPU
-# nodes for them first.
+# Reads the pods again while a Pathways container hasn't reported its image,
+# e.g. when the JobSet restarted after `wait_for_workload_start` and the new
+# pods haven't started yet.
 _READ_ATTEMPTS = 10
 _SECONDS_BETWEEN_READS = 60
 
@@ -180,12 +179,11 @@ def record_pathways_images(
   for attempt in range(1, _READ_ATTEMPTS + 1):
     try:
       core_api = gke.get_core_api_client(project_id, region, cluster_name)
-      # With `use_pathways=False`, this lists the pods of every job of the
-      # JobSet, so the worker pods too, not only the head pod.
+      # This lists the pods of every Job of the JobSet, so the worker pods
+      # too, not only the head pod.
       pods = gke.list_workload_pods(
           core_api,
           workload_id,
-          use_pathways=False,
           workload_kind=gke.WorkloadKind.JOBSET,
           namespace=namespace,
       )

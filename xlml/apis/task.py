@@ -308,7 +308,6 @@ class AXLearnTask(BaseTask):
           project_id=self.gcp_cfg.project_name,
           region=gke.zone_to_region(self.gcp_cfg.zone),
           cluster_name=self.test_cfg.cluster_name,
-          use_pathways=False,
           workload_kind=gke.WorkloadKind.JOBSET,
       )
 
@@ -545,7 +544,6 @@ class XpkRunner(Runner):
           region=gke.zone_to_region(self.configs.task_gcp_config.zone),
           cluster_name=self.configs.task_test_config.cluster_name,
           namespace=self.configs.task_test_config.namespace,
-          use_pathways=self.configs.use_pathways,
           workload_kind=self.configs.workload_kind,
       )
       chain(run_workload, wait_for_workload_start)
@@ -645,7 +643,6 @@ class GclusterRunner(Runner):
           region=gke.zone_to_region(self.configs.task_gcp_config.zone),
           cluster_name=self.configs.task_test_config.cluster_name,
           namespace=self.configs.task_test_config.namespace,
-          use_pathways=self.configs.use_pathways,
           workload_kind=self.configs.workload_kind,
       )
       chain(run_workload, wait_for_workload_start)
