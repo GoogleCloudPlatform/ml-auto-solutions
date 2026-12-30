@@ -1,153 +1,92 @@
-"""Utility for parsing the output of the 'tpu-info' command."""
+"""Utilities for running the 'tpu-info' command with JSON output."""
 
-import re
-from dataclasses import dataclass
-from enum import IntEnum
+import json
+from typing import Any
 
+# The rows tpu-info reports for one metric, e.g.
+# [{"device_id": 0, "duty_cycle_pct": 100.0}, ...].
+MetricRows = list[dict[str, Any]]
 
-# A type alias for a parsed row, mapping column headers to their values.
-_TableRow = dict[str, str]
-
-
-@dataclass
-class Table:
-  """Represents a single parsed table from the tpu-info output."""
-
-  name: str
-  raw_body: str
-  body: list[_TableRow] | None = None
-
-  def parse_body(self):
-    """Parses the raw_body string to populate the structured body attribute."""
-
-    class TableLineIndex(IntEnum):
-      """Below is an example of the text returned by tpu-info, formatted as a
-      table.
-
-      | Chip        | Type         | Devices | PID |
-      |-------------|--------------|---------|-----|
-      | /dev/vfio/0 | TPU v6e chip | 1       | 24  |
-      | /dev/vfio/1 | TPU v6e chip | 1       | 24  |
-      | /dev/vfio/2 | TPU v6e chip | 1       | 24  |
-      | /dev/vfio/3 | TPU v6e chip | 1       | 24  |
-      """
-
-      HEADER = 0
-      SEPARATOR = 1
-      DATA = 2
-
-    lines = self.raw_body.strip().split("\n")
-
-    if len(lines) < TableLineIndex.DATA:
-      self.body = []
-      return
-
-    header_line = lines[TableLineIndex.HEADER]
-    headers = [h.strip() for h in header_line.split("|")[1:-1]]
-
-    data_lines = lines[TableLineIndex.DATA :]
-
-    parsed_body = []
-    for line in data_lines:
-      columns = line.split("|")[1:-1]
-      if len(columns) != len(headers):
-        continue
-
-      row_data: _TableRow = {
-          header: col.strip() for header, col in zip(headers, columns)
-      }
-      parsed_body.append(row_data)
-
-    self.body = parsed_body
+DASHBOARD_COMMAND = "tpu-info dashboard --format json"
+VERSION_COMMAND = "tpu-info --version --format json"
 
 
-def parse_tpu_info_output(output: str) -> list[Table]:
-  """Splits a multi-table Markdown string from tpu-info into Table objects.
+def query_command(metric_names: list[str]) -> str:
+  """Returns the tpu-info command that prints the given metrics as JSON."""
+  return f"tpu-info query --format json --metric {','.join(metric_names)}"
+
+
+def parse_version(output: str) -> dict[str, Any]:
+  """Parses the output of VERSION_COMMAND.
 
   Args:
-    output: The raw string output from the 'tpu-info' command.
+    output: The standard output of VERSION_COMMAND.
 
   Returns:
-    A list of Table objects with attributes populated for each found table.
+    The version info, e.g. {"tpu_info_version": "1.0.0", "libtpu_version":
+    "0.0.55", "accelerator_type": "v6e"}.
+
+  Raises:
+    ValueError: If the output is not JSON.
   """
-  pattern = re.compile(
-      r"^([A-Za-z][^\n]*?)\s*\n+" r"(^\|[^\n]*(?:\n\|[^\n]*)*)", re.MULTILINE
-  )
-
-  parsed_tables = []
-
-  for match in pattern.finditer(output):
-    name = match.group(1).strip()
-    raw_body = match.group(2).strip()
-
-    table = Table(name=name, raw_body=raw_body, body=None)
-
-    table.parse_body()
-    parsed_tables.append(table)
-
-  if not parsed_tables:
-    raise ValueError("Failed to parse any tables from the tpu-info output.")
-
-  return parsed_tables
+  return _load_json(output)
 
 
-if __name__ == "__main__":
-  full_output = """
-TPU Chips
+def parse_dashboard(output: str) -> dict[str, Any]:
+  """Parses the output of DASHBOARD_COMMAND.
 
-| Chip        | Type         | Devices | PID |
-|-------------|--------------|---------|-----|
-| /dev/vfio/0 | TPU v6e chip | 1       | 24  |
-| /dev/vfio/1 | TPU v6e chip | 1       | 24  |
-| /dev/vfio/2 | TPU v6e chip | 1       | 24  |
-| /dev/vfio/3 | TPU v6e chip | 1       | 24  |
+  Args:
+    output: The standard output of DASHBOARD_COMMAND.
 
-TPU Runtime Utilization
+  Returns:
+    The dashboard, e.g. {"tpu_info_version": "1.0.0", "devices": [{
+    "device_id": 0, "device_path": "/dev/vfio/0", "memory_used_bytes": ...,
+    "memory_total_bytes": ..., "duty_cycle_pct": ...,
+    "hbm_bandwidth_util_pct": ..., "process": {"pid": ..., "name": ...}},
+    ...]}.
 
-| Chip | HBM Usage (GiB)      | Duty cycle |
-|------|----------------------|------------|
-| 0    | 8.44 GiB / 31.25 GiB | 100.00%    |
-| 1    | 8.44 GiB / 31.25 GiB | 100.00%    |
-| 4    | 8.44 GiB / 31.25 GiB | 100.00%    |
-| 5    | 8.44 GiB / 31.25 GiB | 100.00%    |
+  Raises:
+    ValueError: If the output is not JSON or reports no devices.
+  """
+  dashboard = _load_json(output)
+  if not dashboard.get("devices"):
+    raise ValueError(f"tpu-info dashboard reported no devices:\n{output}")
+  return dashboard
 
-TensorCore Utilization
 
-| Core ID | TensorCore Utilization |
-|---------|------------------------|
-| 0       | 8.71%                  |
-| 1       | 8.56%                  |
-| 2       | 8.52%                  |
-| 3       | 8.20%                  |
+def parse_query(output: str, metric_names: list[str]) -> dict[str, MetricRows]:
+  """Parses the output of query_command(metric_names).
 
-TPU Buffer Transfer Latency
+  tpu-info reports a metric it cannot read as an "ERROR: ..." string in place
+  of its rows.
 
-| Buffer Size | P50         | P90         | P95          | P999         |
-|-------------|-------------|-------------|--------------|--------------|
-| 8MB+        | 54031.13 us | 96579.79 us | 103413.24 us | 131976.57 us |
+  Args:
+    output: The standard output of query_command(metric_names).
+    metric_names: The metrics that were queried.
 
-TPU Inbound Buffer Transfer Latency
+  Returns:
+    The rows of each queried metric, keyed by metric name.
 
-| Buffer Size | P50         | P90         | P95          | P999         |
-|-------------|-------------|-------------|--------------|--------------|
-| 8MB+        | 53198.63 us | 93329.45 us | 101954.57 us | 132554.97 us |
+  Raises:
+    ValueError: If the output is not JSON, or a queried metric is missing,
+      reported as an error, or has no rows.
+  """
+  metrics = _load_json(output).get("metrics", {})
+  rows_by_metric = {}
+  for name in metric_names:
+    rows = metrics.get(name)
+    if isinstance(rows, str):
+      raise ValueError(
+          f"tpu-info reported an error for metric {name!r}: {rows}"
+      )
+    if not rows:
+      raise ValueError(f"tpu-info returned no rows for metric {name!r}")
+    rows_by_metric[name] = rows
+  return rows_by_metric
 
-╭──────────────────────── Host Compute Latency Status ─────────────────────────╮
-│ WARNING: Host Compute Latency metrics unavailable. Did you start a           │
-│ MULTI_SLICE workload with `TPU_RUNTIME_METRICS_PORTS=8431,8432,8433,8434`?   │
-╰──────────────────────────────────────────────────────────────────────────────╯
-TPU gRPC TCP Minimum RTT
 
-| P50      | P90      | P95      | P999     |
-|----------|----------|----------|----------|
-| 66.79 us | 82.26 us | 84.50 us | 86.18 us |
-
-TPU gRPC TCP Delivery Rate
-
-| P50           | P90           | P95           | P999          |
-|---------------|---------------|---------------|---------------|
-| 12408.00 Mbps | 27133.21 Mbps | 30492.25 Mbps | 35873.24 Mbps |
-"""
-
-  tpu_info_output = parse_tpu_info_output(full_output)
-  print(tpu_info_output)
+def _load_json(output: str) -> dict[str, Any]:
+  try:
+    return json.loads(output)
+  except json.JSONDecodeError as e:
+    raise ValueError(f"tpu-info output is not JSON:\n{output}") from e
