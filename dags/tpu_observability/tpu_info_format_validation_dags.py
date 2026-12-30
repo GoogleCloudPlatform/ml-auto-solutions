@@ -13,17 +13,17 @@
 # limitations under the License.
 
 """
-A DAG orchestrates the process of verifying TensorCore utilization metrics.
-
-This is done by comparing data from Cloud Logging and Cloud Monitoring.
+A DAG that validates the JSON output of the tpu-info CLI on TPU pods.
 """
 
 import copy
 import datetime
+import json
 import os
 import re
 import tempfile
 import logging
+from typing import Any
 
 from airflow import models
 from airflow.decorators import task
@@ -48,7 +48,6 @@ from dags.tpu_observability.configs.common import (
 from dags.tpu_observability.utils import jobset_util as jobset
 from dags.tpu_observability.utils import node_pool_util as node_pool
 from dags.tpu_observability.utils import tpu_info_util as tpu_info
-from dags.tpu_observability.utils.tpu_info_util import parse_tpu_info_output
 from dags.tpu_observability.utils.jobset_util import Workload
 from xlml.utils import subprocess_utils as subprocess
 from dags.common.scheduling_helper.scheduling_helper import SchedulingHelper, get_dag_timeout
@@ -61,42 +60,30 @@ POST_TEST_TIMEOUT = datetime.timedelta(minutes=10)
 TEST_TIMEOUT = DAGRUN_TIMEOUT - PRE_TEST_TIMEOUT - POST_TEST_TIMEOUT
 SCHEDULE = SchedulingHelper.arrange_schedule_time(DAG_ID)
 
-
-@task
-def get_tpu_info_from_pod(info: node_pool.Info, pod_name: str) -> str:
-  """
-  Executes the `tpu-info` command in a specified pod and returns its output.
-
-  This task uses kubectl to run the 'tpu-info' command inside the given pod
-  in the 'default' namespace. The output of the command is captured and
-  returned.
-
-  Args:
-    kubeconfig: The path to the kubeconfig file.
-    pod_name: The name of the pod to execute the command in.
-
-  Returns:
-    The standard output from the 'tpu-info' command.
-  """
-  with tempfile.NamedTemporaryFile() as temp_config_file:
-    env = os.environ.copy()
-    env["KUBECONFIG"] = temp_config_file.name
-
-    cmd = " && ".join([
-        jobset.Command.get_credentials_command(info),
-        f"kubectl exec {pod_name} -n default -- tpu-info",
-    ])
-
-    return subprocess.run_exec(cmd, env=env)
+# Distribution metrics whose rows hold the percentiles of one transfer size.
+DISTRIBUTION_METRICS = [
+    "buffer_transfer_latency",
+    "inbound_buffer_transfer_latency",
+    "grpc_tcp_min_rtt",
+    "grpc_tcp_delivery_rate",
+]
+QUERY_METRICS = ["tensorcore_utilization", *DISTRIBUTION_METRICS]
 
 
 @task
 def validate_tpu_info_format(
     info: node_pool.Info,
     tpu_config: TpuConfig,
+    tpu_cores_per_pod: int,
     pod_names: list[str],
 ) -> None:
-  """Executes tpu-info command and runs all validations sequentially across all pods."""
+  """Runs tpu-info and all validations sequentially across all pods.
+
+  A pod sees the TPU chips it requests (`tpu_cores_per_pod` of the JobSet),
+  e.g. 4 on each host of a 2x4 slice of ct6e-standard-4t, and v6e has one
+  TensorCore per chip, so each pod reports `tpu_cores_per_pod` devices and
+  TensorCores.
+  """
 
   failed_pods = []
   for pod_name in pod_names:
@@ -110,20 +97,30 @@ def validate_tpu_info_format(
         env = os.environ.copy()
         env["KUBECONFIG"] = temp_config_file.name
 
-        cmd = " && ".join([
-            jobset.Command.get_credentials_command(info),
-            f"kubectl exec {pod_name} -n default -- tpu-info",
-        ])
+        subprocess.run_exec(
+            jobset.Command.get_credentials_command(info), env=env
+        )
+        exec_prefix = f"kubectl exec {pod_name} -n default --"
+        version_output = subprocess.run_exec(
+            f"{exec_prefix} {tpu_info.VERSION_COMMAND}", env=env
+        )
+        dashboard_output = subprocess.run_exec(
+            f"{exec_prefix} {tpu_info.DASHBOARD_COMMAND}", env=env
+        )
+        query_output = subprocess.run_exec(
+            f"{exec_prefix} {tpu_info.query_command(QUERY_METRICS)}", env=env
+        )
 
-        raw_output = subprocess.run_exec(cmd, env=env)
+      version = tpu_info.parse_version(version_output)
+      dashboard = tpu_info.parse_dashboard(dashboard_output)
+      metrics = tpu_info.parse_query(query_output, QUERY_METRICS)
 
-      tpu_info_output = parse_tpu_info_output(raw_output)
-
-      verify_table_amount(tpu_info_output)
-      validate_chips_table(tpu_info_output, tpu_config)
-      validate_runtime_table(tpu_info_output)
-      validate_tensorcore_table(tpu_info_output)
-      validate_latency_table(tpu_info_output)
+      validate_accelerator_type(version, tpu_config)
+      validate_chips(dashboard, tpu_cores_per_pod)
+      validate_runtime(dashboard)
+      validate_tensorcore(metrics["tensorcore_utilization"], tpu_cores_per_pod)
+      for metric_name in DISTRIBUTION_METRICS:
+        validate_distribution(metric_name, metrics[metric_name])
       logging.info("Validation succeeded for pod: %s", pod_name)
     except Exception as e:
       logging.error("Validation failed for pod: %s. Error: %s", pod_name, e)
@@ -137,211 +134,171 @@ def validate_tpu_info_format(
     )
 
 
-def verify_table_amount(tpu_info_output: list[tpu_info.Table]):
-  """
-  Verifies if all expected tables are present.
-  """
-  expect_table_names = {
-      "TPU Chips",
-      "TPU Runtime Utilization",
-      "TensorCore Utilization",
-      "TPU Buffer Transfer Latency",
-  }
+def _is_number(value: Any) -> bool:
+  return isinstance(value, (int, float)) and not isinstance(value, bool)
 
-  found_names = {table.name for table in tpu_info_output}
 
-  missing_names = expect_table_names - found_names
-
-  if missing_names:
+def _raise_on_errors(section: str, errors: list[str], raw_output: Any):
+  """Raises an AirflowFailException listing the errors found in a section."""
+  if errors:
+    error_summary = "\n".join(errors)
     raise AirflowFailException(
-        "Mismatched tpu-info tables; "
-        f"required: {expect_table_names}; got: {found_names}"
+        f"Validation failed for {section} with {len(errors)} error(s):\n"
+        f"{error_summary}\n\nRaw tpu-info output:\n"
+        f"{json.dumps(raw_output, indent=2)}"
     )
 
 
-def validate_chips_table(
-    tpu_info_output: list[tpu_info.Table],
-    tpu_config: TpuConfig,
-):
+def validate_accelerator_type(version: dict[str, Any], tpu_config: TpuConfig):
   """
-  Validates the row count and content for the 'TPU Chips' table.
+  Validates the accelerator type reported by `tpu-info --version`.
+
+  The dashboard of tpu-info 1.0.0 no longer reports the chip type, so it is
+  checked against the version info instead.
   """
-  errors = []
-  content = next(
-      (table for table in tpu_info_output if table.name == "TPU Chips"),
-      None,
-  )
-
-  expected_rows = 4
-  if len(content.body) != expected_rows:
-    raise AirflowFailException(
-        f"Unexpected row count; except: {expected_rows}; got:"
-        f" {len(content.body)}"
-    )
-
   tpu_type = tpu_config.tpu_version.value
+  accelerator_type = version.get("accelerator_type")
 
-  for row_dict in content.body:
-    for header, data in row_dict.items():
-      match header:
-        case "Chip":
-          if not re.match(r"/dev/vfio/\d+", data):
-            errors.append(
-                f"Unexpected {header}; except: '/dev/vfio/NNN'; got: '{data}'"
-            )
-        case "Type":
-          if tpu_type not in data:
-            errors.append(
-                f"Unexpected {header}; except: string contains '{tpu_type}';"
-                f" got: '{data}'"
-            )
-        case "PID":
-          if not (data.isdigit() and int(data) > 0):
-            errors.append(
-                f"Unexpected {header}; except: a positive integer; got: "
-                f"'{data}'"
-            )
-
-  if errors:
-    error_summary = "\n".join(errors)
-    raise AirflowFailException(
-        f"Validation failed for {content.name} table with {len(errors)} "
-        f"error(s):\n{error_summary}\n\n"
-        f"Raw table output:\n{content.raw_body}"
+  errors = []
+  if not (isinstance(accelerator_type, str) and tpu_type in accelerator_type):
+    errors.append(
+        f"Unexpected accelerator_type; expect: string contains '{tpu_type}';"
+        f" got: {accelerator_type!r}"
     )
 
+  _raise_on_errors("version info", errors, version)
 
-def validate_runtime_table(tpu_info_output: list[tpu_info.Table]):
+
+def validate_chips(dashboard: dict[str, Any], expected_rows: int):
   """
-  Validates the row count and content of table 'TPU Runtime Utilization'
+  Validates the device count, device paths and owner PIDs of the dashboard.
+  A device on a non-first host of a slice may have no owner process.
   """
-  errors = []
-  content = next(
-      (
-          table
-          for table in tpu_info_output
-          if table.name == "TPU Runtime Utilization"
-      ),
-      None,
+  devices = dashboard["devices"]
+
+  if len(devices) != expected_rows:
+    raise AirflowFailException(
+        f"Unexpected device count; expect: {expected_rows}; got:"
+        f" {len(devices)}"
+    )
+
+  # tpu-info 1.0.0 looks for the owner of device N at /dev/vfio/N or on the
+  # N-th local chip. On a non-first host of a slice, the device IDs start from
+  # an offset (e.g., 4-7 on the second host of a 2x4 slice) while the local
+  # chips start from /dev/vfio/0, so tpu-info reports no owner there.
+  offset = min(
+      (d["device_id"] for d in devices if isinstance(d.get("device_id"), int)),
+      default=0,
   )
 
-  expected_rows = 4
-  if len(content.body) != expected_rows:
-    raise AirflowFailException(
-        f"Unexpected row count; except: {expected_rows}; got:"
-        f" {len(content.body)}"
+  errors = []
+  devices_without_owner = []
+  for device in devices:
+    device_id = device.get("device_id")
+    device_path = device.get("device_path")
+    if not (
+        isinstance(device_path, str)
+        and re.fullmatch(r"/dev/vfio/\d+", device_path)
+    ):
+      errors.append(
+          f"Unexpected device_path of device {device_id}; expect:"
+          f" '/dev/vfio/NNN'; got: {device_path!r}"
+      )
+
+    process = device.get("process")
+    if process is None and offset > 0:
+      devices_without_owner.append(device_id)
+      continue
+    pid = (process or {}).get("pid")
+    if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
+      errors.append(
+          f"Unexpected process pid of device {device_id}; expect: a positive"
+          f" integer; got: {pid!r}"
+      )
+
+  if devices_without_owner:
+    logging.info(
+        "Skip the owner PID check of devices %s, which tpu-info cannot find"
+        " on a non-first host of a slice (device ID offset %d).",
+        devices_without_owner,
+        offset,
     )
-
-  for row_dict in content.body:
-    for header, data in row_dict.items():
-      match header:
-        case "HBM Usage (GiB)":
-          regex = re.match(r"(\d+\.\d+)\s*GiB\s*/\s*(\d+\.\d+)\s*GiB", data)
-          if regex:
-            used, total = float(regex.group(1)), float(regex.group(2))
-            if used > total:
-              errors.append(
-                  f"Unexpected {header}; expect: 'used HBM <= total HBM'; got:"
-                  f" '{used} GiB > {total} GiB'"
-              )
-          else:
-            errors.append(
-                f"Unexpected {header}; expect: 'N.NN GiB / N.NN GiB'; got:"
-                f" '{data}'"
-            )
-        case "Duty cycle":
-          duty_match = re.match(r"(\d+\.\d+)%", data)
-          if not (duty_match and 0.0 <= float(duty_match.group(1)) <= 100.0):
-            errors.append(
-                f"Unexpected {header}; expect: 'a percentage between"
-                f" 0.0-100.0'; got: '{data}'"
-            )
-  if errors:
-    error_summary = "\n".join(errors)
-    raise AirflowFailException(
-        f"Validation failed for {content.name} table with"
-        f" {len(errors)} error(s):\n{error_summary}\n\nRaw table"
-        f" output:\n{content.raw_body}"
-    )
+  _raise_on_errors("dashboard devices", errors, devices)
 
 
-def validate_tensorcore_table(tpu_info_output: list[tpu_info.Table]):
+def validate_runtime(dashboard: dict[str, Any]):
   """
-  Validates the row count and content of table 'TensorCore Utilization'
+  Validates the HBM usage, duty cycle and HBM bandwidth utilization of each
+  device in the dashboard. The HBM bandwidth utilization may be null.
+  """
+  devices = dashboard["devices"]
+
+  errors = []
+  for device in devices:
+    device_id = device.get("device_id")
+    used = device.get("memory_used_bytes")
+    total = device.get("memory_total_bytes")
+    if not (_is_number(used) and _is_number(total) and 0 <= used <= total):
+      errors.append(
+          f"Unexpected HBM usage of device {device_id}; expect: 'used HBM <="
+          f" total HBM' in bytes; got: used={used!r}, total={total!r}"
+      )
+
+    for key in ("duty_cycle_pct", "hbm_bandwidth_util_pct"):
+      if key not in device:
+        errors.append(f"Missing {key} of device {device_id}")
+        continue
+      value = device[key]
+      # tpu-info reports the HBM bandwidth utilization as null when libtpu
+      # does not provide it, as on v6e.
+      if key == "hbm_bandwidth_util_pct" and value is None:
+        continue
+      if not (_is_number(value) and 0.0 <= value <= 100.0):
+        errors.append(
+            f"Unexpected {key} of device {device_id}; expect: 'a percentage"
+            f" between 0.0-100.0'; got: {value!r}"
+        )
+
+  _raise_on_errors("dashboard devices", errors, devices)
+
+
+def validate_tensorcore(rows: tpu_info.MetricRows, expected_rows: int):
+  """
+  Validates the row count and values of metric 'tensorcore_utilization'.
+  """
+  if len(rows) != expected_rows:
+    raise AirflowFailException(
+        f"Unexpected row count; expect: {expected_rows}; got: {len(rows)}"
+    )
+
+  errors = []
+  for row in rows:
+    value = row.get("utilization")
+    if not (_is_number(value) and 0.0 < value <= 100.0):
+      errors.append(
+          f"Unexpected utilization of core {row.get('core_id')}; expect: 'a"
+          f" percentage > 0.0 and <= 100.0'; got: {value!r}"
+      )
+
+  _raise_on_errors("tensorcore_utilization", errors, rows)
+
+
+def validate_distribution(metric_name: str, rows: tpu_info.MetricRows):
+  """
+  Validates that every percentile of a distribution metric is positive.
   """
   errors = []
-  content = next(
-      (
-          table
-          for table in tpu_info_output
-          if table.name == "TensorCore Utilization"
-      ),
-      None,
-  )
+  for row in rows:
+    for percentile in ("p50", "p90", "p95", "p999"):
+      value = row.get(percentile)
+      if not (_is_number(value) and value > 0):
+        errors.append(
+            f"Unexpected {percentile} of transfer size"
+            f" {row.get('transfer_size')!r}; expect: 'a positive number'; got:"
+            f" {value!r}"
+        )
 
-  expected_rows = 4
-  if len(content.body) != expected_rows:
-    raise AirflowFailException(
-        f"Unexpected row count; except: {expected_rows}; got:"
-        f" {len(content.body)}"
-    )
-  for row_dict in content.body:
-    for header, data in row_dict.items():
-      match header:
-        case "TensorCore Utilization":
-          util_match = re.match(r"(\d+\.\d+)%", data)
-          if not (util_match and 0.0 < float(util_match.group(1)) <= 100.0):
-            errors.append(
-                f"Unexpected {header}; expect: 'a percentage > 0.0 and <="
-                f" 100.0'; got: '{data}'"
-            )
-  if errors:
-    error_summary = "\n".join(errors)
-    raise AirflowFailException(
-        f"Validation failed for {content.name} table with"
-        f" {len(errors)} error(s):\n{error_summary}\n\nRaw table"
-        f" output:\n{content.raw_body}"
-    )
-
-
-def validate_latency_table(tpu_info_output: list[tpu_info.Table]):
-  """
-  Validates the row count and content of table 'TPU Buffer Transfer Latency'
-  """
-  errors = []
-  content = next(
-      (
-          table
-          for table in tpu_info_output
-          if table.name == "TPU Buffer Transfer Latency"
-      ),
-      None,
-  )
-
-  if content.body is None or len(content.body) == 0:
-    raise AirflowFailException(
-        "Unexpected row count; expects at least one data row; got: 0"
-    )
-
-  for row_dict in content.body:
-    for header, data in row_dict.items():
-      match header:
-        case "Buffer Size":
-          continue
-        case "P50" | "P90" | "P95" | "P999":
-          if not (data.endswith(" us") and float(data.replace(" us", "")) > 0):
-            errors.append(
-                f"Unexpected {header}; expect: 'a positive float ending in \""
-                f" us\"'; got: '{data}'"
-            )
-
-  if errors:
-    error_summary = "\n".join(errors)
-    raise AirflowFailException(
-        f"Validation failed for {content.name} table with"
-        f" {len(errors)} error(s):\n{error_summary}\n\nRaw table"
-        f" output:\n{content.raw_body}"
-    )
+  _raise_on_errors(metric_name, errors, rows)
 
 
 # Keyword arguments are generated dynamically at runtime (pylint does not
@@ -358,35 +315,40 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
     catchup=False,
     tags=["gke", "tpu-observability", "tpu-info", "TPU", "v6e-8"],
     description=(
-        "This DAG verifies the format of the tables in the tpu-info output "
-        "using tpu-info CLI tool. It includes 4 tables: TPU Chips, TPU "
-        "Runtime Utilization, TensorCore Utilization, and TPU Buffer Transfer "
-        "Latency."
+        "This DAG verifies the JSON output of the tpu-info CLI tool: the "
+        "accelerator type, the devices of the dashboard, TensorCore "
+        "utilization, and the buffer transfer latency, inbound buffer "
+        "transfer latency, gRPC TCP minimum RTT and gRPC TCP delivery rate "
+        "distributions."
     ),
     doc_md="""
       # Format Validation DAG
-      # This DAG verifies the format of the tables in the tpu-info output.
+      # This DAG verifies the JSON output of tpu-info.
 
       ### Description
       This DAG automates the validation of the tpu-info command-line tool's
-      output format.It verifies the structure and content of key metric tables,
-      including "TPU Chips", "TPU Runtime Utilization", "TensorCore
-      Utilization", and "TPU Buffer Transfer Latency", by running the tool on a
-      live GKE cluster with TPU node pools.
+      JSON output. It verifies the accelerator type reported by
+      `tpu-info --version`, the structure and content of the dashboard's
+      devices (device paths, owner processes, HBM usage, duty cycle and HBM
+      bandwidth utilization), TensorCore utilization, and the buffer transfer
+      latency, inbound buffer transfer latency, gRPC TCP minimum RTT and gRPC
+      TCP delivery rate distributions, by running the tool on a live GKE
+      cluster with TPU node pools.
 
       ### Prerequisites
       This test requires an existing GKE cluster.
       A pre-built Docker image containing the necessary jax, libtpu, and
-      tpu-info packages must also be available in a repository accessible
-      by the GKE cluster.
+      tpu-info (1.0.0 or later) packages must also be available in a
+      repository accessible by the GKE cluster.
 
       ### Procedures
       The DAG begins by creating temporary GKE TPU node pools for the test.
       Once the node pools are running, it schedules a Kubernetes JobSet and
-      waits for the pods to become active. It then executes the tpu-info
-      command within these pods to capture the raw text output. This output is
-      parsed into structured tables, and a series of validation tasks check
-      each table for the correct structure, row counts, and data formats.
+      waits for the pods to become active. It then runs
+      `tpu-info --version --format json`, `tpu-info dashboard --format json`
+      and `tpu-info query --format json` within these pods, and a series of
+      validation tasks check the output for the expected accelerator type,
+      device and row counts, and value ranges.
       Finally, regardless of the test outcome, the DAG cleans up all created
       resources, including the JobSet and the temporary node pools.
       """,
@@ -458,6 +420,7 @@ with models.DAG(  # pylint: disable=unexpected-keyword-arg
         )(
             info=cluster_info,
             tpu_config=config,
+            tpu_cores_per_pod=jobset_config.tpu_cores_per_pod,
             pod_names=startup.running_pods,
         )
 
